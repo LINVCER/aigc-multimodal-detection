@@ -78,6 +78,8 @@ python -m ml.datasets.text.ingest_thesis --in ml/datasets/text/raw/thesis/train 
 | `--allow-missing-names` | 关 | 清单和封面都拿不到姓名时默认整篇跳过（无法打码） |
 | `--max-ocr-noise` | 1.0 | 每 100 字 OCR 噪声命中数（汉字间空格、拆开的数字字母、扫描错字）超过即排除该段 |
 | `--max-doc-noise-ratio` | 0.3 | 噪声段占正文段比例达到该值时整篇跳过 |
+| `--max-doc-exclude-ratio` | 0.9 | 排除段占全篇段数比例达到该值时整篇跳过（扫描件、解析失败、正文区间判错） |
+| `--warn-back-matter-ratio` | 0.5 | `back_matter` 占全篇比例达到该值时标 `suspect_early_end`，由 §6.1 批次关口拦 |
 
 评测集不限段数，整篇入库，便于按篇统计误报率。
 
@@ -90,6 +92,8 @@ python -m ml.datasets.text.ingest_thesis --in ml/datasets/text/raw/thesis/train 
 - `skipped_year` / `skipped_no_year`：被年份拦下的篇数，回头补清单
 - `skipped_no_names`：拿不到姓名的篇数，补清单 `names` 后重跑
 - `skipped_ocr_noisy`：OCR 噪声过重整篇跳过的篇数，换文字版或剔除
+- `skipped_over_excluded`：排除段占比过高整篇跳过的篇数，人工打开确认是扫描件还是规则误判
+- `suspect_early_end`：正文终点疑似判早的文件名，逐篇抽查
 - `skipped_dup_file`：内容重复的副本数，不用处理
 - `per_file[].names_source`：`manifest` / `auto` / `manifest+auto`，只有 `auto` 的篇抽查时重点看人名
 - `per_file[].running_lines`：删掉的页眉页脚行数，长论文为 0 说明页眉没识别到，要抽查
@@ -107,6 +111,7 @@ python -m ml.datasets.text.ingest_thesis --in ml/datasets/text/raw/thesis/train 
 python -m ml.datasets.text.validate_dataset \
   ml/datasets/text/data/evalsets/eval_real_thesis.jsonl ml/datasets/text/raw/custom/thesis_human.jsonl \
   --report ml/datasets/text/data/validate-report.json \
+  --stats ml/datasets/text/data/evalsets/eval_real_thesis.stats.json ml/datasets/text/raw/custom/thesis_human.stats.json \
   --review-html ml/datasets/text/data/review.html --pdf-root ml/datasets/text/raw/thesis --review-n 30
 ```
 
@@ -114,7 +119,19 @@ python -m ml.datasets.text.validate_dataset \
 |---|---|---|
 | error（行级） | schema 不合法、长度越界、`meta` 必填缺失、年份 > 2022、残留声明 / 致谢 / 成果清单 / 参考文献 / 校名页眉 / 目录 / 手机邮箱身份证学号 | 默认零容忍；查 `examples` 定位原因，修规则或剔除该篇后重跑 |
 | error（数据集级） | 同一篇（`doc_id`）、同一学校、同一段文本同时出现在训练和评测 | 回到 §3 重新按学校切分 |
+| error（批次统计，`--stats`） | 见下表，任一项不达标 | 报告 `stats_gate.checks[].detail` 列出涉及的文件，逐篇处理后重跑入库 |
 | warning | 段首 / 段尾不完整、疑似章节标题残留、OCR 噪声偏高、同集重复 | 不拦截，抽查时重点看 |
+
+批次统计阈值（每个 stats 文件分别判定，参数可调，调宽要在批次记录里写原因）：
+
+| 检查项 | 默认阈值 | 参数 |
+|---|---|---|
+| 质量原因跳过占比（缺年份、无姓名、OCR、排除率过高；年份晚于上限不算） | ≤ 0.2 | `--max-skip-ratio` |
+| 未跳过却 0 段入集的篇数 | 0 | `--max-kept-zero` |
+| 单篇在原文找不到的段数（`unmatched`） | ≤ 9 | `--max-unmatched-per-doc` |
+| 正文终点疑似判早的篇数 | 0 | `--max-early-end` |
+| 只靠封面自动抽名的篇数占比 | ≤ 0.2 | `--max-auto-names-ratio` |
+| 章节种类（不含「正文」） | ≥ 4，且含方法 / 实验 / 结果 / 结论之一 | `--min-section-kinds` |
 
 `meta` 必填字段统一定义在 `schema.py` 的 `REQUIRED_META`：论文数据为 `file / md5 / page_start / page_end / section / year`，`school` 有值时参与泄漏校验。报告和抽查页含原文片段，只留本地。
 

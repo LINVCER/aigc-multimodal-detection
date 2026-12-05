@@ -22,6 +22,8 @@
 - error：行级不合格（schema、meta 必填、残留声明 / 致谢 / 页眉 / 参考文献 / PII、论文年份越界），
   或数据集级问题（同一篇跨训练与评测、评测集学校出现在训练集、跨集重复文本）。超过 --max-error-rate 退出码 1。
 - warning：不拦截，但要在抽查时重点看（段首段尾不完整、疑似章节标题残留、OCR 噪声偏高、同集重复）。
+- 批次统计（--stats 传入 ingest_thesis 的 *.stats.json）：跳过率、0 段入集篇数、切段错位、终点判早、
+  自动抽名占比、章节覆盖，任一项不达标即不通过。
 
 报告里带文本片段，可能含未打码的 PII，只留本地，不入 git。
 """
@@ -175,6 +177,45 @@ def validate(paths: list[str], args: argparse.Namespace) -> tuple[dict, list[dic
     return report, rows_ok
 
 
+CORE_SECTIONS = {"方法", "实验", "结果", "结论"}
+
+
+def check_stats(paths: list[str], args: argparse.Namespace) -> dict:
+    """入库统计（ingest_thesis 产出的 *.stats.json）的批次关口：逐项对照阈值，任一项不达标即不通过。"""
+    checks: list[dict] = []
+    for path in paths:
+        with open(path, encoding="utf-8") as f:
+            st = json.load(f)
+        ingested = [x for x in st.get("per_file", []) if not x.get("skip")]
+        # 年份晚于上限是正常过滤，不算质量问题；缺年份、无姓名、OCR、排除率过高才算
+        quality_skip = sum(st.get(k, 0) for k in ("skipped_no_year", "skipped_no_names", "skipped_ocr_noisy",
+                                                  "skipped_over_excluded"))
+        attempted = len(ingested) + quality_skip + st.get("skipped_year", 0)
+        secs = {k for k, v in (st.get("by_section") or {}).items() if v and k != "正文"}
+        unmatched = {x["file"]: (x.get("excluded") or {}).get("unmatched", 0) for x in ingested}
+        auto_only = [x["file"] for x in ingested if x.get("names_source") == "auto"]
+        kept_zero = [x["file"] for x in ingested if not x.get("kept")]
+        items = [
+            ("skip_ratio", quality_skip / attempted if attempted else 1.0, "<=", args.max_skip_ratio, []),
+            ("kept_zero_docs", len(kept_zero), "<=", args.max_kept_zero, kept_zero),
+            ("max_unmatched_per_doc", max(unmatched.values(), default=0), "<=", args.max_unmatched_per_doc,
+             [k for k, v in unmatched.items() if v > args.max_unmatched_per_doc]),
+            ("suspect_early_end", len(st.get("suspect_early_end") or []), "<=", args.max_early_end,
+             st.get("suspect_early_end") or []),
+            ("auto_names_ratio", len(auto_only) / len(ingested) if ingested else 0.0, "<=",
+             args.max_auto_names_ratio, auto_only),
+            ("section_kinds", len(secs), ">=", args.min_section_kinds, sorted(secs)),
+            ("has_core_section", int(bool(secs & CORE_SECTIONS)), ">=", 1, sorted(secs & CORE_SECTIONS)),
+        ]
+        for name, val, op, limit, files in items:
+            ok = val <= limit if op == "<=" else val >= limit
+            checks.append({"stats": os.path.basename(path), "check": name, "value": round(val, 3), "op": op,
+                           "limit": limit, "passed": ok, "detail": files[:20]})
+    failed = [c for c in checks if not c["passed"]]
+    return {"passed": bool(checks) and not failed, "failed": [f"{c['stats']}:{c['check']}" for c in failed],
+            "checks": checks}
+
+
 # ---------------------------------------------------------------------------
 # 人工抽查页：PDF 原页截图 + 切出的段落，逐条标通过 / 不通过，结果可导出 JSON
 # ---------------------------------------------------------------------------
@@ -298,7 +339,29 @@ def _selftest() -> None:
         rep, _ = validate([clean, evals], args)
         de = rep["dataset_errors"]
         assert de["doc_in_train_and_eval"] == 1 and de["school_in_train_and_eval"] == 1 and not rep["passed"], de
-    print(f"validate_dataset selftest ok：{len(bad)} 类行级问题全部命中，跨集泄漏（同篇 / 同校）可拦截")
+
+        # 批次统计关口：合格批次通过；试点式问题批次（无清单姓名、终点判早、切段错位、章节单一）逐项拦下
+        sargs = argparse.Namespace(max_skip_ratio=0.2, max_kept_zero=0, max_unmatched_per_doc=9, max_early_end=0,
+                                   max_auto_names_ratio=0.2, min_section_kinds=4)
+        doc = {"skip": None, "kept": 10, "names_source": "manifest", "excluded": {"unmatched": 1}}
+        good_st = {"skipped_year": 3, "skipped_no_names": 1, "suspect_early_end": [],
+                   "by_section": {"摘要": 5, "引言": 10, "方法": 20, "实验": 10, "结论": 5},
+                   "per_file": [{**doc, "file": f"t{i}.pdf"} for i in range(10)]}
+        bad_st = {"skipped_no_year": 5, "suspect_early_end": ["x.pdf"], "by_section": {"摘要": 5, "引言": 3},
+                  "per_file": [{**doc, "file": "x.pdf", "kept": 0, "names_source": "auto"},
+                               {**doc, "file": "y.pdf", "excluded": {"unmatched": 30}}]}
+        paths = []
+        for name, st in (("good", good_st), ("bad", bad_st)):
+            paths.append(os.path.join(d, f"{name}.stats.json"))
+            with open(paths[-1], "w", encoding="utf-8") as f:
+                json.dump(st, f, ensure_ascii=False)
+        gate = check_stats(paths[:1], sargs)
+        assert gate["passed"], gate
+        gate = check_stats(paths[1:], sargs)
+        failed = {x.split(":")[1] for x in gate["failed"]}
+        assert failed == {"skip_ratio", "kept_zero_docs", "max_unmatched_per_doc", "suspect_early_end",
+                          "auto_names_ratio", "section_kinds", "has_core_section"}, failed
+    print(f"validate_dataset selftest ok：{len(bad)} 类行级问题全部命中，跨集泄漏（同篇 / 同校）可拦截，批次统计 7 项阈值可拦截")
 
 
 def main() -> None:
@@ -312,6 +375,13 @@ def main() -> None:
     p.add_argument("--pdf-root", help="原始 PDF 根目录，按 meta.file + md5 找原文件")
     p.add_argument("--review-n", type=int, default=30)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--stats", nargs="*", default=[], help="ingest_thesis 产出的 *.stats.json，过批次统计关口")
+    p.add_argument("--max-skip-ratio", type=float, default=0.2, help="质量原因整篇跳过的占比上限（不含年份晚于上限）")
+    p.add_argument("--max-kept-zero", type=int, default=0, help="未跳过却 0 段入集的篇数上限")
+    p.add_argument("--max-unmatched-per-doc", type=int, default=9, help="单篇在原文找不到的段数上限")
+    p.add_argument("--max-early-end", type=int, default=0, help="正文终点疑似判早的篇数上限")
+    p.add_argument("--max-auto-names-ratio", type=float, default=0.2, help="只靠封面自动抽名（清单未填）的篇数占比上限")
+    p.add_argument("--min-section-kinds", type=int, default=4, help="章节种类下限（不含「正文」），且须含方法/实验/结果/结论之一")
     p.add_argument("--selftest", action="store_true")
     args = p.parse_args()
     if args.selftest:
@@ -321,6 +391,9 @@ def main() -> None:
         p.error("至少传一个 JSONL")
 
     report, rows_ok = validate(args.inputs, args)
+    if args.stats:
+        report["stats_gate"] = check_stats(args.stats, args)
+        report["passed"] = report["passed"] and report["stats_gate"]["passed"]
     out = args.report or os.path.splitext(args.inputs[0])[0] + ".validate.json"
     with open(out, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
@@ -334,7 +407,9 @@ def main() -> None:
         print(f"抽查页 {args.review_html}：{n} 段")
     print(f"{'通过' if report['passed'] else '不通过'}：{report['rows']} 行，行级 error {report['bad_rows']} 行"
           f"（{report['error_rate']:.2%}），error {report['errors']}，数据集级 {report['dataset_errors']}，"
-          f"warning {report['warnings']}；报告 {out}")
+          f"warning {report['warnings']}；"
+          + (f"批次统计不达标 {report['stats_gate']['failed']}；" if report.get("stats_gate", {}).get("failed") else "")
+          + f"报告 {out}")
     sys.exit(0 if report["passed"] else 1)
 
 

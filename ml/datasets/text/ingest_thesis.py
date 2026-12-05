@@ -567,9 +567,18 @@ def ingest_file(path: str, meta_row: dict, args: argparse.Namespace, seen: set[s
                   "school": (meta_row.get("school") or "").strip() or None},
         ))
         stat["by_section"][m["section"]] += 1
+    n_para = stat["paragraphs"]
+    stat["exclude_ratio"] = round(sum(stat["excluded"].values()) / n_para, 3) if n_para else 1.0
+    stat["back_matter_ratio"] = round(stat["excluded"]["back_matter"] / n_para, 3) if n_para else 0.0
+    # 正文终点判早时，后半篇正文整段被当成后置部分排除，不会污染数据但会丢正文，交给批次关口拦
+    stat["suspect_early_end"] = stat["back_matter_ratio"] >= args.warn_back_matter_ratio
     if stat["body"] and noisy / stat["body"] >= args.max_doc_noise_ratio:
         # 噪声段占比过高说明整篇是扫描 / OCR 文本层，剩下的段也带伪影，整篇不收
         stat["skip"] = "ocr_noisy"
+        return [], stat
+    if stat["exclude_ratio"] >= args.max_doc_exclude_ratio:
+        # 几乎全被排除：扫描件、解析失败或正文区间判错，剩下的零星段不可信
+        stat["skip"] = "over_excluded"
         return [], stat
     stat["kept"] = len(samples)
     return samples, stat
@@ -603,7 +612,7 @@ def _selftest() -> None:
     def page(*items: str) -> str:
         return "\n\n".join(items)
 
-    def build(cover_names: bool, noisy: bool, tail: str = "") -> str:
+    def build(cover_names: bool, noisy: bool, tail: str = "", early_end: bool = False) -> str:
         text = (lambda t: " ".join(t)) if noisy else (lambda t: t)
         pages = [page("某某大学", "硕士学位论文", "城市交通流量预测方法研究",
                       *(["作 者：张 三", "指导教师：李四 教授"] if cover_names else []), "学科专业：交通工程"),
@@ -621,7 +630,9 @@ def _selftest() -> None:
                     paras.append("[262]谢雨萍. 城市路网建模[J]. 系统工程, 2018.")
                 if (ci, pi) == (2, 1):
                     paras.append("研 宄 结 果 表 明 ， 该 方 法 在 5 0 个 路 网 上 的 B EI 指 标 均 优 于 基 线 方 法 ， 平 均 误 差 下 降 明 显 。")
-                pages.append(page(header, title, *paras))
+                # 正文中途冒出一行「参考文献」（如章末小节标题），终点会被判早
+                extra = ["参考文献"] if early_end and (ci, pi) == (1, 0) else []
+                pages.append(page(header, *extra, title, *paras))
         pages.append(page(header, "参考文献", "[1]李四. 交通流量预测综述[J]. 交通学报, 2019.",
                           "王五. 深度学习[M]. 北京: 科学出版社, 2017. 赵六. 图网络[J]. 计算机学报, 2020."))
         pages.append(page(header, "攻读硕士学位期间发表的论文",
@@ -635,7 +646,14 @@ def _selftest() -> None:
         os.makedirs(src)
         files = {"a_ok.txt": build(True, False), "b_copy.txt": build(True, False),
                  "late.txt": build(True, False, "\n\n晚"), "noyear.txt": build(True, False, "\n\n缺"),
-                 "nonames.txt": build(False, False, "\n\n无"), "noisy.txt": build(True, True)}
+                 "nonames.txt": build(False, False, "\n\n无"), "noisy.txt": build(True, True),
+                 "early.txt": build(True, False, "\n\n早", early_end=True),
+                 # 正文几乎全是英文：只剩摘要一段可用，应按排除率整篇拦
+                 "english.txt": "\f".join([page("作 者：张 三", "指导教师：李四 教授"), page("摘 要", body),
+                                           page("第1章 Introduction", *[
+                                               f"Paragraph {j} studies traffic flow prediction on real road networks "
+                                               "and compares graph neural networks with classical statistical baselines."
+                                               for j in range(40)])])}
         for fname, content in files.items():
             with open(os.path.join(src, fname), "w", encoding="utf-8") as f:
                 f.write(content)
@@ -644,7 +662,8 @@ def _selftest() -> None:
             f.write("file,scenario,year,names\n"
                     "a_ok.txt,academic_master,2021-06,\nb_copy.txt,academic_master,2021,\n"
                     "late.txt,academic_master,2023,\nnoyear.txt,academic_master,,\n"
-                    "nonames.txt,academic_master,2020,\nnoisy.txt,academic_master,2020,张三\n")
+                    "nonames.txt,academic_master,2020,\nnoisy.txt,academic_master,2020,张三\n"
+                    "early.txt,academic_master,2020,\nenglish.txt,academic_master,2020,\n")
         out = os.path.join(d, "out.jsonl")
         argv = sys.argv
         sys.argv = ["ingest_thesis", "--in", src, "--manifest", manifest, "--out", out, "--max-paras-per-doc", "10"]
@@ -658,9 +677,13 @@ def _selftest() -> None:
             rows = [json.loads(x) for x in f if x.strip()]
 
     assert (st["files"], st["skipped_dup_file"], st["skipped_year"], st["skipped_no_year"],
-            st["skipped_no_names"], st["skipped_ocr_noisy"]) == (1, 1, 1, 1, 1, 1), st
-    ok = next(x for x in st["per_file"] if x["file"] == "a_ok.txt")
+            st["skipped_no_names"], st["skipped_ocr_noisy"], st["skipped_over_excluded"]) == (2, 1, 1, 1, 1, 1, 1), st
+    per = {x["file"]: x for x in st["per_file"]}
+    ok = per["a_ok.txt"]
     assert ok["names_source"] == "auto" and ok["running_lines"] >= 12, ok
+    assert ok["exclude_ratio"] < 0.5 and not ok["suspect_early_end"], ok
+    assert per["english.txt"]["skip"] == "over_excluded" and per["english.txt"]["exclude_ratio"] >= 0.9, per["english.txt"]
+    assert st["suspect_early_end"] == ["early.txt"] and per["early.txt"]["skip"] is None, per["early.txt"]
     assert ok["excluded"].get("ocr_noise") == 1 and ok["excluded"].get("non_chinese") == 1, ok["excluded"]
     assert ok["excluded"].get("reference") == 1, ok["excluded"]
     assert len(rows) == 10, len(rows)
@@ -680,7 +703,8 @@ def _selftest() -> None:
             assert m["page_start"] == m["page_end"] == 6 + ci * 3 + int(hit.group(2)), (m, r["text"][:12])
         else:
             assert m["section"] == "摘要" and m["page_start"] == 3, m
-    print(f"ingest_thesis selftest ok：{len(rows)} 段，章节分布 {dict(secs)}，整篇拦截 5 篇（重复 / 年份×2 / 无姓名 / OCR）")
+    print(f"ingest_thesis selftest ok：{len(rows)} 段，章节分布 {dict(secs)}，整篇拦截 6 篇（重复 / 年份×2 / 无姓名 / OCR / 排除率），"
+          f"终点判早标记 {st['suspect_early_end']}")
 
 
 def main() -> None:
@@ -704,6 +728,10 @@ def main() -> None:
                    help="每 100 字 OCR 噪声命中数超过该值的段排除")
     p.add_argument("--max-doc-noise-ratio", type=float, default=0.3,
                    help="OCR 噪声段占正文段比例达到该值时整篇跳过")
+    p.add_argument("--max-doc-exclude-ratio", type=float, default=0.9,
+                   help="排除段占全篇段数比例达到该值时整篇跳过")
+    p.add_argument("--warn-back-matter-ratio", type=float, default=0.5,
+                   help="back_matter 段占全篇比例达到该值时标 suspect_early_end（正文终点疑似判早）")
     p.add_argument("--selftest", action="store_true", help="离线自测，不读真实论文")
     args = p.parse_args()
     if args.selftest:
@@ -754,7 +782,8 @@ def main() -> None:
         if st["skip"]:
             skipped_by[st["skip"]] += 1
             log.warning("跳过 %s：%s", rel, {"no_names": "清单和封面都没有可打码的姓名",
-                                             "ocr_noisy": "OCR 噪声段占比过高"}[st["skip"]])
+                                             "ocr_noisy": "OCR 噪声段占比过高",
+                                             "over_excluded": "排除段占比过高"}[st["skip"]])
         if args.max_paras_per_doc and len(samples) > args.max_paras_per_doc:
             samples = sample_by_section(samples, args.max_paras_per_doc, args.seed)
             st["kept"] = len(samples)
@@ -772,7 +801,9 @@ def main() -> None:
     summary = {
         "files": len(stats) - sum(skipped_by.values()), "skipped_year": skipped_year,
         "skipped_no_year": skipped_no_year, "skipped_dup_file": skipped_dup_file,
-        "skipped_no_names": skipped_by["no_names"], "skipped_ocr_noisy": skipped_by["ocr_noisy"], "samples": n,
+        "skipped_no_names": skipped_by["no_names"], "skipped_ocr_noisy": skipped_by["ocr_noisy"],
+        "skipped_over_excluded": skipped_by["over_excluded"], "samples": n, "as_train": args.as_train,
+        "suspect_early_end": [s["file"] for s in stats if s.get("suspect_early_end")],
         "by_section": dict(sum((Counter(s["by_section"]) for s in stats), Counter())),
         "by_scenario": dict(Counter(s.scenario for s in all_samples)),
         "docs_without_manifest_year": sum(1 for s in stats if not s["year"]),
