@@ -84,6 +84,9 @@ def check_row(d: dict, args: argparse.Namespace) -> tuple[TextSample | None, lis
         if s.meta.get(key) in (None, ""):
             errors.append("meta_missing")
             break
+    if s.split not in TRAIN_SPLITS and (s.meta.get("llm_trim") or {}).get("deleted"):
+        # 评测集决定真论文误报率，只能是作者原文，大模型删改过的段不准进
+        errors.append("llm_edit_in_eval")
     if s.origin == "thesis":
         y = _year(s.meta.get("year"))
         if s.label == 0 and y is not None and y > THESIS_MAX_YEAR:
@@ -252,13 +255,40 @@ def _render_pages(pdf: str, pages: list[int], text: str) -> list[str]:
     return out
 
 
-def write_review_html(rows: list[dict], out: str, pdf_root: str, n: int, seed: int) -> int:
+def select_review(rows: list[dict], n: int, seed: int, strategy: str = "risk") -> list[dict]:
+    """
+    抽查选段。risk（默认）：按学校分组（无学校按文件）轮流抽，保证每校都看到；组内优先抽切段高风险的段
+    （meta.risk：紧挨被排除段、续接段、截过句、全篇首末段）和触发 warning 的段。random：纯随机。
+    """
+    rng = random.Random(seed)
+    pool = [r for r in rows if (r.get("meta") or {}).get("page_start")]
+    if strategy == "random":
+        return rng.sample(pool, min(n, len(pool)))
+    wargs = argparse.Namespace(warn_ocr_noise=0.5)
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for r in pool:
+        m = r["meta"]
+        groups[m.get("school") or m.get("file", "")].append(r)
+    queues = []
+    for g in groups.values():
+        rng.shuffle(g)
+        g.sort(key=lambda r: -(len(r["meta"].get("risk") or []) + 2 * len(check_row(r, wargs)[2])))
+        queues.append(g)
+    rng.shuffle(queues)
+    picked: list[dict] = []
+    while len(picked) < n and any(queues):
+        for q in queues:
+            if q and len(picked) < n:
+                picked.append(q.pop(0))
+    return picked
+
+
+def write_review_html(rows: list[dict], out: str, pdf_root: str, n: int, seed: int, strategy: str = "risk") -> int:
     try:
         import fitz  # noqa: F401
     except ImportError as e:
         raise SystemExit("生成抽查页需要 pymupdf：pip install pymupdf") from e
-    pool = [r for r in rows if (r.get("meta") or {}).get("page_start")]
-    picked = random.Random(seed).sample(pool, min(n, len(pool)))
+    picked = select_review(rows, n, seed, strategy)
     cache: dict = {}
     cards: list[str] = []
     for i, r in enumerate(picked, 1):
@@ -270,7 +300,7 @@ def write_review_html(rows: list[dict], out: str, pdf_root: str, n: int, seed: i
         cards.append(
             f'<section data-id="{i}" data-doc="{html.escape(r.get("doc_id", ""))}" data-page="{m["page_start"]}">'
             f'<div class=pdf>{img_html}</div><div class=txt>'
-            f'<p class=meta>#{i} · {html.escape(m.get("file", ""))} · 第 {m["page_start"]}–{m["page_end"]} 页 · {html.escape(str(m.get("section")))}</p>'
+            f'<p class=meta>#{i} · {html.escape(m.get("file", ""))} · 第 {m["page_start"]}–{m["page_end"]} 页 · {html.escape(str(m.get("section")))}{(" · 风险 " + html.escape(",".join(m.get("risk") or []))) if m.get("risk") else ""}</p>'
             f'<p class=body>{html.escape(r["text"])}</p>'
             f'<label><input type=radio name=r{i} value=pass> 通过</label> '
             f'<label><input type=radio name=r{i} value=fail> 不通过</label> '
@@ -340,6 +370,18 @@ def _selftest() -> None:
         de = rep["dataset_errors"]
         assert de["doc_in_train_and_eval"] == 1 and de["school_in_train_and_eval"] == 1 and not rep["passed"], de
 
+        # 评测集出现大模型删改过的段 → error；训练集允许
+        trimmed = {"model": "stub", "verdict": "trim", "deleted": ["重庆大学硕士学位论文"]}
+        assert "llm_edit_in_eval" in check_row(row(body, split="eval_real_thesis", llm_trim=trimmed), args)[1]
+        assert "llm_edit_in_eval" not in check_row(row(body, llm_trim=trimmed), args)[1]
+
+        # 风险抽查：每校都抽到，组内高风险段优先
+        pool = [row(body + str(i), doc=f"d{i}", school=f"校{i % 3}", risk=(["cont"] if i == 4 else [])) for i in range(12)]
+        picked = select_review(pool, 3, 0)
+        assert {r["meta"]["school"] for r in picked} == {"校0", "校1", "校2"}, picked
+        assert any(r["meta"]["risk"] for r in picked if r["meta"]["school"] == "校1"), picked
+        assert len(select_review(pool, 5, 0, "random")) == 5
+
         # 批次统计关口：合格批次通过；试点式问题批次（无清单姓名、终点判早、切段错位、章节单一）逐项拦下
         sargs = argparse.Namespace(max_skip_ratio=0.2, max_kept_zero=0, max_unmatched_per_doc=9, max_early_end=0,
                                    max_auto_names_ratio=0.2, min_section_kinds=4)
@@ -361,7 +403,7 @@ def _selftest() -> None:
         failed = {x.split(":")[1] for x in gate["failed"]}
         assert failed == {"skip_ratio", "kept_zero_docs", "max_unmatched_per_doc", "suspect_early_end",
                           "auto_names_ratio", "section_kinds", "has_core_section"}, failed
-    print(f"validate_dataset selftest ok：{len(bad)} 类行级问题全部命中，跨集泄漏（同篇 / 同校）可拦截，批次统计 7 项阈值可拦截")
+    print(f"validate_dataset selftest ok：{len(bad)} 类行级问题全部命中，跨集泄漏（同篇 / 同校）与评测集大模型删改可拦截，按校按风险抽查生效，批次统计 7 项阈值可拦截")
 
 
 def main() -> None:
@@ -374,6 +416,8 @@ def main() -> None:
     p.add_argument("--review-html", help="生成人工抽查页（需 --pdf-root 与 pymupdf）")
     p.add_argument("--pdf-root", help="原始 PDF 根目录，按 meta.file + md5 找原文件")
     p.add_argument("--review-n", type=int, default=30)
+    p.add_argument("--review-strategy", choices=("risk", "random"), default="risk",
+                   help="risk：按学校轮流、组内优先高风险段；random：纯随机")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--stats", nargs="*", default=[], help="ingest_thesis 产出的 *.stats.json，过批次统计关口")
     p.add_argument("--max-skip-ratio", type=float, default=0.2, help="质量原因整篇跳过的占比上限（不含年份晚于上限）")
@@ -403,7 +447,7 @@ def main() -> None:
     if args.review_html:
         if not args.pdf_root:
             p.error("--review-html 需要 --pdf-root")
-        n = write_review_html(rows_ok, args.review_html, args.pdf_root, args.review_n, args.seed)
+        n = write_review_html(rows_ok, args.review_html, args.pdf_root, args.review_n, args.seed, args.review_strategy)
         print(f"抽查页 {args.review_html}：{n} 段")
     print(f"{'通过' if report['passed'] else '不通过'}：{report['rows']} 行，行级 error {report['bad_rows']} 行"
           f"（{report['error_rate']:.2%}），error {report['errors']}，数据集级 {report['dataset_errors']}，"

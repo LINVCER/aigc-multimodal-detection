@@ -80,10 +80,17 @@ python -m ml.datasets.text.ingest_thesis --in ml/datasets/text/raw/thesis/train 
 | `--max-doc-noise-ratio` | 0.3 | 噪声段占正文段比例达到该值时整篇跳过 |
 | `--max-doc-exclude-ratio` | 0.9 | 排除段占全篇段数比例达到该值时整篇跳过（扫描件、解析失败、正文区间判错） |
 | `--warn-back-matter-ratio` | 0.5 | `back_matter` 占全篇比例达到该值时标 `suspect_early_end`，由 §6.1 批次关口拦 |
+| `--reject-ocr-layer` | 关 | 扫描件 OCR 文字层（逐字定位，超过 60% 的汉字片段是单字）整篇不收，只要原生电子版 |
+| `--min-quality` | 0 | 质量分低于该值整篇跳过 |
+| `--top-docs` | 0（不限） | 只保留质量分最高的 N 篇，其余记 `quality_rank` |
 
 评测集不限段数，整篇入库，便于按篇统计误报率。
 
-脚本自动处理的部分：只取「摘要」到「参考文献 / 致谢 / 附录 / 攻读学位期间成果 / 作者简介」之前的正文区间；按页删除校名页眉和每页重复的章名；PDF 回流时「2.2.2游戏…」「一、研究背景」这类无空格编号标题单独成段，不粘进正文；目录区在正文长段或目录条目再次出现（正文章标题）处结束，最多 150 段，老排版无点线目录不会吞掉全文；排除目录、声明正文、无空格编号（`[262]谢雨萍…`）与带 `[J][M]` 标识的参考文献；内容相同的副本只收一份（`doc_id` 按文件 MD5）。
+**多收、按篇严筛**：全量入库时不要追求每篇都解析干净，按目标篇数的 1.5~2 倍收论文，用 `--reject-ocr-layer` 去掉扫描件，再用 `--top-docs` 留质量分最高的。质量分 = 最终入集段数 / 正文区间段数，版式解析出问题的篇会被排除大量段落，分数自然偏低。被筛掉的篇看 `per_file[].skip` 和 `quality`，不用逐篇修规则。
+
+PDF 必须用 pymupdf 解析（不再回退 pypdf：知网 PDF 经 pypdf 抽出来几乎一字一行）。脚本按文字坐标重建物理行（同一基线的片段拼成一行、识别首行缩进），兼容知网 OCR 文字层一字一片段、行带倾斜的情况。
+
+脚本自动处理的部分：只取「摘要」到「参考文献 / 致谢 / 附录 / 攻读学位期间成果 / 作者简介」之前的正文区间；按页删除校名页眉和每页重复的章名，以及页底文献脚注（①… / 「1 董秀芳.…」，剥掉后跨页段落能接上）；PDF 回流时「2.2.2游戏…」「一、研究背景」「（一）研究现状」这类无空格编号标题，以及「参考文献」「在学期间研究成果」等后置标题、`[n]` 条目行单独成段，不粘进正文；带逗号句号的「第三章为……。」按正文处理；表格数据行单独排除（`table`），不改章节；目录区在正文长段或目录条目再次出现（正文章标题）处结束，最多 150 段，老排版无点线目录不会吞掉全文；排除目录、声明正文、无空格编号（`[262]谢雨萍…`）与带 `[J][M]` 标识的参考文献；段落补齐句子边界：段尾截到最后一个句末标点，续接上一段的开头半句去掉，全段没有句末标点的不收（`incomplete`）；去掉正文引用标号 `[4]`、圈号注号、着重号被抽成的句点；封面姓名兼容「作 者 曾晓冬」「论文作者 胡楠」「姓 名 袁 仑」等无冒号写法；内容相同的副本只收一份（`doc_id` 按文件 MD5）。
 
 ## 6. 入库后检查
 
@@ -95,10 +102,14 @@ python -m ml.datasets.text.ingest_thesis --in ml/datasets/text/raw/thesis/train 
 - `skipped_over_excluded`：排除段占比过高整篇跳过的篇数，人工打开确认是扫描件还是规则误判
 - `suspect_early_end`：正文终点疑似判早的文件名，逐篇抽查
 - `skipped_dup_file`：内容重复的副本数，不用处理
+- `skipped_ocr_layer` / `skipped_low_quality` / `skipped_quality_rank`：被 `--reject-ocr-layer` / `--min-quality` / `--top-docs` 筛掉的篇数
+- `text_layer`：`digital`（原生电子版）/ `ocr`（扫描件 OCR 层）篇数；`quality_median`：入集篇质量分中位数
+- `per_file[].quality`：单篇质量分；`per_file[].text_layer`：单篇文字层类型
 - `per_file[].names_source`：`manifest` / `auto` / `manifest+auto`，只有 `auto` 的篇抽查时重点看人名
-- `per_file[].running_lines`：删掉的页眉页脚行数，长论文为 0 说明页眉没识别到，要抽查
+- `per_file[].running_lines`：删掉的页眉页脚行数，长论文为 0 说明页眉没识别到，要抽查；对照 `per_file[].edge_top`（各页首尾最常见的行及页数）判断是本来没有页眉还是没识别出来
+- `per_file[].footnote_lines`：删掉的页下脚注行数，文科论文为 0 时抽查脚注是否混进正文
 - `per_file[].kept = 0`：基本是扫描件或解析失败，人工打开确认后从清单删除
-- `per_file[].excluded`：`front_matter`、`back_matter`、`toc`、`reference`、`ocr_noise`、`non_chinese` 等排除原因；`back_matter` 占全篇一半以上说明正文终点判早了，要抽查
+- `per_file[].excluded`：`front_matter`、`back_matter`、`toc`、`reference`、`table`、`incomplete`、`ocr_noise`、`non_chinese` 等排除原因；`back_matter` 占全篇一半以上说明正文终点判早了，要抽查
 - `by_section`：训练集各章节都应有样本，只剩摘要 / 引言说明抽样没生效
 
 - `excluded.unmatched`：在 PDF 文字层里找不到原文的段（切段拼错），按篇数不应超过个位数
@@ -118,6 +129,7 @@ python -m ml.datasets.text.validate_dataset \
 | 级别 | 规则 | 处理 |
 |---|---|---|
 | error（行级） | schema 不合法、长度越界、`meta` 必填缺失、年份 > 2022、残留声明 / 致谢 / 成果清单 / 参考文献 / 校名页眉 / 目录 / 手机邮箱身份证学号 | 默认零容忍；查 `examples` 定位原因，修规则或剔除该篇后重跑 |
+| error（行级） | 评测集段带大模型删改记录（`llm_edit_in_eval`，见 §6.4） | 评测集从入库产出重新生成，不经过 `llm_trim` |
 | error（数据集级） | 同一篇（`doc_id`）、同一学校、同一段文本同时出现在训练和评测 | 回到 §3 重新按学校切分 |
 | error（批次统计，`--stats`） | 见下表，任一项不达标 | 报告 `stats_gate.checks[].detail` 列出涉及的文件，逐篇处理后重跑入库 |
 | warning | 段首 / 段尾不完整、疑似章节标题残留、OCR 噪声偏高、同集重复 | 不拦截，抽查时重点看 |
@@ -139,6 +151,48 @@ python -m ml.datasets.text.validate_dataset \
 
 打开 `review.html`：每段左边是 PDF 原页截图（黄色高亮为段落首尾定位，需 `pymupdf`），右边是切出的段落。
 逐条标「通过 / 不通过」并写原因，点「导出结果 JSON」存档。每批抽 30 段，有 1 段不通过就回到脚本修规则，不要手工删掉了事。
+
+抽样默认 `--review-strategy risk`：按学校轮流抽（没填学校按文件），保证每个学校的版式都被看到；同校内优先抽切段高风险的段，卡片上会标出风险标签：
+
+| `meta.risk` | 含义 |
+|---|---|
+| `after_excluded` | 紧挨在被排除段（表格、脚注、标题等）后面，最容易粘进残渣 |
+| `cont` | 跨页 / 跨段续接拼出来的段 |
+| `trimmed` | 段首或段尾截掉过半句 |
+| `doc_first` / `doc_last` | 全篇第一段 / 最后一段，正文起止判错时先坏在这里 |
+
+触发 warning 的段也优先抽。要做无偏的合格率估计时改用 `--review-strategy random`。
+
+**评测集与训练集标准不同**：评测集决定「真论文误报率」这个对外指标，必须逐段人工核对（全部过一遍 `review.html`，`--review-n` 设为评测集段数），不准经过大模型处理；训练集段数大，靠自动关口 + 抽查 + 下面的回归集和大模型清洗兜底。
+
+### 6.3 回归集
+
+每次改 `ingest_thesis` 的规则前后都跑回归集，防止修好一个学校的版式、弄坏另一个学校的版式：
+
+```bash
+# 冻结：一批论文人工抽查确认无误后执行；期望文件含原文片段，放 raw/ 下不进 git
+python -m ml.datasets.text.thesis_regression freeze --in ml/datasets/text/raw/thesis_regression   --manifest ml/datasets/text/raw/thesis_regression/manifest.csv   --expect ml/datasets/text/raw/thesis_regression/expect.json
+
+# 检查：改完规则后跑，不通过退出码 1
+python -m ml.datasets.text.thesis_regression check --in ... --manifest ... --expect ...
+```
+
+检查四项：整篇跳过原因不变；入集段数变化在 ±20% + 3 段内；冻结时每篇挑的 3 个锚点原文仍完整产出；产出没有 §6.1 的残留 error。每次试点出过问题的论文都加进回归集。改规则后结果变好（多救回一篇）也会报差异，人工确认后重新 `freeze`。
+
+### 6.4 大模型清洗（只删不改，仅训练集）
+
+规则漏掉的少量残渣（粘进正文的页眉、表格行、脚注、半句）可交给大模型标出、由程序删除：
+
+```bash
+PARAPHRASE_BASE_URL=... PARAPHRASE_API_KEY=... PARAPHRASE_MODEL=... python -m ml.datasets.text.llm_trim --in ml/datasets/text/raw/custom/thesis_human.jsonl   --out ml/datasets/text/raw/custom/thesis_human.trim.jsonl --resume
+```
+
+- 大模型只返回「要删的原文片段」或「整段丢弃」，不改写任何字。label 0 是作者原文，改写后就成了润色文本，标签会错。
+- 程序逐条在原文中定位删除（片段必须恰好出现一次），再核对：结果是原文的子序列、删除不超过 40%（`--max-delete-ratio`）、不短于下限、以句末标点结尾。任一条不满足就不采纳，记入 `*.trim.rejects.jsonl`；整段丢弃的也进这个文件，抽查时一起看。
+- 处理过的段都带 `meta.llm_trim`（模型、结论、删掉的片段），可追溯。接口报错或回复不合格的段原样保留，记 `verdict: invalid`。
+- 评测集（`split` 不是 train / val）原样透传，不发给模型；§6.1 校验会拦下带删改记录的评测段。
+- **运行前须确认**：论文原文发往外部 API 是否在授权范围内（§1），以及用哪家模型。
+- 清洗后的文件同样要过 §6.1 校验和 §6.2 抽查。
 
 ## 7. 存储与安全
 
@@ -166,6 +220,7 @@ python -m ml.datasets.text.validate_dataset \
 - [ ] 发 CHEAT 授权申请（同时问商业授权）
 - [ ] 清单模板发给提供方，按 §4 收齐九列
 - [ ] 先拿 20~30 篇试跑，`validate_dataset` 通过且 §6.2 抽查 30 段全部通过后再批量
+- [ ] 试跑论文冻结为回归集（§6.3），之后改规则先过回归集
 - [ ] eval / train 按学校切分落目录
 - [ ] 产出 `eval_real_thesis.jsonl` + `thesis_human.jsonl`，DVC 打 tag
 - [ ] 预拉 HC3 / CSL / M4：`python -m ml.datasets.text.download_datasets --only csl,hc3,m4`

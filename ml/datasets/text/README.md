@@ -84,7 +84,7 @@ wang_2019.docx,academic_phd,2019,
 - `names` 是要打码的作者 / 导师姓名；手机 / 邮箱 / 身份证 / 学号由 `clean_text` 统一打码；封面、声明、授权书、目录、参考文献、致谢整段丢弃
 - 中文占比低于 `--min-zh-ratio`（默认 0.5）的段排除，挡掉英文摘要
 - `--max-paras-per-doc N` 按章节分层随机抽 N 段（`--seed` 固定结果），不是取前 N 段
-- 解析依赖：`pip install pymupdf python-docx`（没有 pymupdf 时退到 pypdf）
+- 解析依赖：`pip install pymupdf python-docx`（PDF 必须有 pymupdf，不再回退 pypdf）
 
 **跑基线**：
 
@@ -98,6 +98,13 @@ python -m ml.evaluation.text.eval --checkpoint models/text/aigc_detector_v3_thes
 报告里看四个数：整体 `fpr`、`by_section`（摘要 / 引言 / 方法 / 结论哪一章最容易被冤枉）、`per_doc`（中位数、p90、超过 20% 的篇数、最差 10 篇）、`top_false_positives`（被判最像 AI 的 15 段原文，人工复看）。验收线 `fpr ≤ 0.05`，基线阶段只记数字不拦截。
 
 同一批论文加 `--as-train` 可产出训练用人类样本到 `raw/custom/`，由 `build_dataset --sources custom` 按 doc_id 划分；评测用的那批要和训练用的分开，不能同一篇既训又评。
+
+全量入库的配套工具（用法见指南 §5、§6）：
+
+- `--reject-ocr-layer` / `--min-quality` / `--top-docs`：多收论文，按篇质量分只留解析干净的
+- `validate_dataset --review-strategy risk`：抽查按学校轮流、优先高风险段
+- `thesis_regression freeze|check`：规则改动前后跑回归集
+- `llm_trim`：训练集残渣交大模型标出、程序只删不改并校验；评测集不经过
 
 ## 评测集（`data/evalsets/`）
 
