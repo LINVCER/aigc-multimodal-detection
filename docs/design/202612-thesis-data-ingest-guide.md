@@ -40,10 +40,10 @@ ml/datasets/text/raw/thesis/
 
 | 列 | 必填 | 说明 |
 |---|---|---|
-| file | ✅ | 文件名（不含目录），与实际文件一致 |
+| file | ✅ | 相对 `--in` 的路径或文件名；有同名文件时必须写相对路径，否则这几篇都匹配不到清单、按缺年份跳过 |
 | scenario | ✅ | 见 §2 |
 | year | ✅ | 答辩或提交年份，`2021`、`2021-06` 均可 |
-| names | ✅ | 作者、导师姓名，`;` 分隔，用于正文打码 |
+| names | ✅ | 作者、导师姓名，`;` 分隔，用于正文打码。脚本会从封面「作者：」「指导教师：」等字段自动补抽，但各校封面格式不一，不能代替手填 |
 | school | ✅ | 用于按学校切分 §3，不进样本正文 |
 | discipline | 建议 | 学科，用于分学科统计误报率 |
 | source | ✅ | 来源类型，对应 §1 |
@@ -75,19 +75,53 @@ python -m ml.datasets.text.ingest_thesis --in ml/datasets/text/raw/thesis/train 
 | `--min-zh-ratio` | 0.5 | 汉字 /（汉字 + 拉丁字母）低于此值的段排除（英文摘要等），数字和公式不计 |
 | `--max-paras-per-doc` | 0（不限） | 训练集建议 10；按章节分层随机抽，不是取前 N 段 |
 | `--seed` | 42 | 抽样种子，同一篇重跑结果一致 |
+| `--allow-missing-names` | 关 | 清单和封面都拿不到姓名时默认整篇跳过（无法打码） |
+| `--max-ocr-noise` | 1.0 | 每 100 字 OCR 噪声命中数（汉字间空格、拆开的数字字母、扫描错字）超过即排除该段 |
+| `--max-doc-noise-ratio` | 0.3 | 噪声段占正文段比例达到该值时整篇跳过 |
 
 评测集不限段数，整篇入库，便于按篇统计误报率。
+
+脚本自动处理的部分：只取「摘要」到「参考文献 / 致谢 / 附录 / 攻读学位期间成果 / 作者简介」之前的正文区间；按页删除校名页眉和每页重复的章名；排除目录、声明正文、无空格编号（`[262]谢雨萍…`）与带 `[J][M]` 标识的参考文献；内容相同的副本只收一份（`doc_id` 按文件 MD5）。
 
 ## 6. 入库后检查
 
 看输出旁边的 `*.stats.json`：
 
 - `skipped_year` / `skipped_no_year`：被年份拦下的篇数，回头补清单
+- `skipped_no_names`：拿不到姓名的篇数，补清单 `names` 后重跑
+- `skipped_ocr_noisy`：OCR 噪声过重整篇跳过的篇数，换文字版或剔除
+- `skipped_dup_file`：内容重复的副本数，不用处理
+- `per_file[].names_source`：`manifest` / `auto` / `manifest+auto`，只有 `auto` 的篇抽查时重点看人名
+- `per_file[].running_lines`：删掉的页眉页脚行数，长论文为 0 说明页眉没识别到，要抽查
 - `per_file[].kept = 0`：基本是扫描件或解析失败，人工打开确认后从清单删除
-- `per_file[].excluded`：`front_matter`、`reference`、`non_chinese` 等排除原因，某篇排除比例异常高要抽查
+- `per_file[].excluded`：`front_matter`、`back_matter`、`toc`、`reference`、`ocr_noise`、`non_chinese` 等排除原因；`back_matter` 占全篇一半以上说明正文终点判早了，要抽查
 - `by_section`：训练集各章节都应有样本，只剩摘要 / 引言说明抽样没生效
 
-**人工抽查**：每批随机抽 30 段，确认没有残留姓名、学号、致谢内容，切段没有把两章拼在一起。
+- `excluded.unmatched`：在 PDF 文字层里找不到原文的段（切段拼错），按篇数不应超过个位数
+
+### 6.1 进训练前校验（必经）
+
+评测集和训练集**一起**传给校验脚本，才能查出跨集泄漏；不通过（退出码 1）不准进 `build_dataset`：
+
+```bash
+python -m ml.datasets.text.validate_dataset \
+  ml/datasets/text/data/evalsets/eval_real_thesis.jsonl ml/datasets/text/raw/custom/thesis_human.jsonl \
+  --report ml/datasets/text/data/validate-report.json \
+  --review-html ml/datasets/text/data/review.html --pdf-root ml/datasets/text/raw/thesis --review-n 30
+```
+
+| 级别 | 规则 | 处理 |
+|---|---|---|
+| error（行级） | schema 不合法、长度越界、`meta` 必填缺失、年份 > 2022、残留声明 / 致谢 / 成果清单 / 参考文献 / 校名页眉 / 目录 / 手机邮箱身份证学号 | 默认零容忍；查 `examples` 定位原因，修规则或剔除该篇后重跑 |
+| error（数据集级） | 同一篇（`doc_id`）、同一学校、同一段文本同时出现在训练和评测 | 回到 §3 重新按学校切分 |
+| warning | 段首 / 段尾不完整、疑似章节标题残留、OCR 噪声偏高、同集重复 | 不拦截，抽查时重点看 |
+
+`meta` 必填字段统一定义在 `schema.py` 的 `REQUIRED_META`：论文数据为 `file / md5 / page_start / page_end / section / year`，`school` 有值时参与泄漏校验。报告和抽查页含原文片段，只留本地。
+
+### 6.2 人工抽查
+
+打开 `review.html`：每段左边是 PDF 原页截图（黄色高亮为段落首尾定位，需 `pymupdf`），右边是切出的段落。
+逐条标「通过 / 不通过」并写原因，点「导出结果 JSON」存档。每批抽 30 段，有 1 段不通过就回到脚本修规则，不要手工删掉了事。
 
 ## 7. 存储与安全
 
@@ -114,7 +148,7 @@ python -m ml.datasets.text.ingest_thesis --in ml/datasets/text/raw/thesis/train 
 - [ ] 确定论文来源，授权书模板定稿并签回
 - [ ] 发 CHEAT 授权申请（同时问商业授权）
 - [ ] 清单模板发给提供方，按 §4 收齐九列
-- [ ] 先拿 20~30 篇试跑，按 §6 抽查通过后再批量
+- [ ] 先拿 20~30 篇试跑，`validate_dataset` 通过且 §6.2 抽查 30 段全部通过后再批量
 - [ ] eval / train 按学校切分落目录
 - [ ] 产出 `eval_real_thesis.jsonl` + `thesis_human.jsonl`，DVC 打 tag
 - [ ] 预拉 HC3 / CSL / M4：`python -m ml.datasets.text.download_datasets --only csl,hc3,m4`
