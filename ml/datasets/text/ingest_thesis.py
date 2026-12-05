@@ -94,6 +94,14 @@ BACK_MATTER = re.compile(
 BACK_MATTER_MIN_POS = 0.3
 # 段内短标题碎片（「第3章 …」「2.1 …」），不并入后文正文
 HEADING_LIKE = re.compile(r"^\s*(第\s*[一二三四五六七八九十百0-9]+\s*[章节篇]|\d+(\.\d+){0,3}[\s、．.]|[一二三四五六七八九十]+[、．.])")
+# PDF 物理行里的编号标题（老排版编号后常无空格：「2.2.2游戏教学现状」「一、研究背景」）。
+# 比 HEADING_LIKE 严：数字编号后须紧跟汉字 / 字母，避免折行到行首的「3.5%」「2019.」被当成标题
+HEADING_LINE = re.compile(
+    r"^\s*(第\s*[一二三四五六七八九十百0-9]+\s*[章节篇]|[一二三四五六七八九十]+\s*[、．.]"
+    r"|\d+(\.\d+){1,3}(?![\d.%])\s*[一-鿿A-Za-z]|\d+\s*[、．]\s*[一-鿿]|\d+\s+[一-鿿])")
+HEADING_PUNCT = re.compile(r"[，。；！？,;]")
+# 目录区最多这么多段：老排版目录无点线、正文又被拆成短行时，靠它兜底不让目录区吞掉全文
+TOC_MAX_PIECES = 150
 
 # 封面 / 文末声明里的姓名字段；字间允许 OCR 留下的空格，但不跨行。
 # 带「姓名 / 签名」的字段冒号可省；裸「作者」「导师」必须带冒号，否则正文「作者指出」会把「指出」当成人名打码
@@ -217,6 +225,11 @@ def strip_running_lines(pages: list[str]) -> tuple[list[str], int]:
 # 行 → 段落（PDF 抽出的是物理行，先按版式线索回流成逻辑段）
 # ---------------------------------------------------------------------------
 
+def is_heading_line(s: str) -> bool:
+    """短、带章节编号、不含句读的物理行视为标题，回流时前后都断开，不粘进正文。"""
+    return len(s) <= 30 and HEADING_LINE.match(s) is not None and not HEADING_PUNCT.search(s)
+
+
 def reflow_lines(text: str) -> str:
     """
     PDF 行回流：句末标点收尾且下一行以缩进 / 标题开头 → 断段；短行（< 0.6 倍中位行宽）收尾 → 断段；
@@ -236,7 +249,7 @@ def reflow_lines(text: str) -> str:
                 buf = ""
             continue
         indented = ln.startswith(("　", "  ", "\t"))
-        is_title = SECTION_TITLE.match(s) is not None and len(s) < 40
+        is_title = (SECTION_TITLE.match(s) is not None and len(s) < 40) or is_heading_line(s)
         if buf and (indented or is_title):
             out.append(buf)
             buf = ""
@@ -254,6 +267,30 @@ def is_long_body(text: str) -> bool:
     return len(text) >= 60 and re.search(r"[。；！？]", text) is not None
 
 
+def toc_key(s: str) -> str:
+    """目录条目与正文标题的比对键：去掉末尾页码、点线和空白。"""
+    s = re.sub(r"[\s.…·]*([0-9]+|[IVXLCivxlc]+)\s*$", "", s)
+    return re.sub(r"[\s.…·　]+", "", s)
+
+
+def toc_zone_end(pieces: list[str], i: int) -> int:
+    """
+    目录标题在 i，返回目录区终点（不含）：第一个正文长段；或目录里出现过的条目再次出现（即正文章标题，
+    老排版目录无点线、正文被拆成短行时只能靠它）；最多 TOC_MAX_PIECES 段。
+    """
+    seen: set[str] = set()
+    stop = min(len(pieces), i + 1 + TOC_MAX_PIECES)
+    for j in range(i + 1, stop):
+        if is_long_body(pieces[j]):
+            return j
+        k = toc_key(pieces[j])
+        if k in seen:
+            return j
+        if len(k) >= 2:
+            seen.add(k)
+    return stop
+
+
 def body_window(pieces: list[str]) -> tuple[int, int]:
     """
     正文区间 [start, end)：起点是后面紧跟正文长段的摘要 / 第一章标题（目录里的同名条目后面不跟长段）；
@@ -266,11 +303,11 @@ def body_window(pieces: list[str]) -> tuple[int, int]:
                 (is_long_body(p) or any(is_long_body(q) for q in pieces[i + 1:i + 4])):
             start = i
             break
-    # 目录区：从「目录」标题到其后第一个正文长段。目录里的后置条目不能当终点，只靠位置比例挡不住短论文 / 长目录
+    # 目录区里的后置条目不能当终点，只靠位置比例挡不住短论文 / 长目录
     toc_end = start
     for i in range(start, len(pieces)):
         if TOC_TITLE.match(pieces[i]):
-            toc_end = next((j for j in range(i + 1, len(pieces)) if is_long_body(pieces[j])), len(pieces))
+            toc_end = toc_zone_end(pieces, i)
             break
     end = len(pieces)
     floor = max(start + 1, toc_end, int(len(pieces) * BACK_MATTER_MIN_POS))
@@ -282,16 +319,9 @@ def body_window(pieces: list[str]) -> tuple[int, int]:
 
 
 def classify(text: str, state: dict) -> tuple[str | None, str]:
-    """正文区间内的单段分类：返回 (排除原因或 None, 当前章节)。state 携带当前章节与是否在目录里。"""
+    """正文区间内的单段分类：返回 (排除原因或 None, 当前章节)。目录区由 segment_paragraphs 按 toc_zone_end 整块排除。"""
     if TOC_TITLE.match(text):
-        state["in_toc"] = True
         return "toc", state["section"]
-    if state.get("in_toc"):
-        if not is_long_body(text):
-            if SECTION_TITLE.match(text) or HEADING_LIKE.match(text):
-                state["section"] = normalize_section(text)
-            return "toc", state["section"]
-        state["in_toc"] = False
     if len(text) < 40 and BACK_MATTER.match(text):
         return "toc", state["section"]
     if FRONT_MATTER.search(text):
@@ -317,13 +347,19 @@ def segment_paragraphs(text: str) -> list[dict]:
     pieces = [re.sub(r"[\t ]+", " ", raw).strip() for raw in re.split(r"\n\s*\n", text)]
     pieces = [p for p in pieces if p]
     start, end = body_window(pieces)
-    state = {"in_toc": False, "section": "正文"}
+    state = {"section": "正文"}
     out: list[dict] = []
     pending = ""   # 待并入下一正文段的短片段
+    toc_until = -1
     for idx, p in enumerate(pieces):
         if idx < start or idx >= end:
             out.append({"text": p, "excluded": True, "section": state["section"],
                         "reason": "front_matter" if idx < start else "back_matter"})
+            continue
+        if TOC_TITLE.match(p):
+            toc_until = toc_zone_end(pieces, idx)
+        if idx < toc_until:
+            out.append({"text": p, "excluded": True, "reason": "toc", "section": state["section"]})
             continue
         reason, section = classify(p, state)
         if reason is not None:
@@ -604,6 +640,29 @@ def _selftest() -> None:
     short_doc = ["摘 要", long_para, "目 录", "第1章 绪论", "参考文献", "致 谢", "第1章 绪论", long_para, long_para,
                  "参考文献", "[1]李四. 交通预测[J]. 交通学报, 2019."]
     assert body_window(short_doc) == (0, 9), body_window(short_doc)
+
+    # 老 CNKI 排版 ①：编号标题无空格、无缩进，和前后正文行粘连
+    w = "幼儿园游戏教学是学前教育的重要组成部分，对幼儿身心发展具有重要意义"
+    flowed = reflow_lines("\n".join([
+        w + "，", "本研究据此展开调查与分析。", "2.2.2游戏教学的现状", w + "，", "教师普遍重视游戏活动的组织。",
+        "一、研究背景", w + "。", "第三章 幼儿园 游戏教学", w + "，", "3.5%的教师认为课时不足。"]))
+    paras = flowed.split("\n\n")
+    for h in ("2.2.2游戏教学的现状", "一、研究背景", "第三章 幼儿园 游戏教学"):
+        assert h in paras, f"编号标题没有独立成段：{h} → {paras}"
+    assert any(p.endswith("3.5%的教师认为课时不足。") and len(p) > 30 for p in paras), "行首「3.5%」被误当成标题"
+
+    # 老 CNKI 排版 ②：目录无点线，正文被拆成一行一段（都不是 ≥60 字的长段），目录区不能吞掉全文
+    line = "本章介绍幼儿园游戏教学的研究背景与研究意义，"
+    toc_doc = (["摘 要", long_para, "目 录"]
+               + ["第一章 绪论 1", "1.1 研究背景 1", "第二章 研究方法 5", "参考文献 30", "致 谢 33"]
+               + ["第一章 绪论", "1.1 研究背景"] + [f"{line}第{i}行内容。" for i in range(20)]
+               + ["第二章 研究方法"] + [f"{line}第{i}行内容。" for i in range(20)]
+               + ["参考文献", "[1]李四. 游戏教学[J]. 学前教育研究, 2015.", "致 谢", "感谢导师的悉心指导。"])
+    segs = segment_paragraphs("\n\n".join(toc_doc))
+    toc_n = sum(1 for s in segs if s.get("reason") == "toc")
+    body_n = sum(1 for s in segs if not s["excluded"])
+    assert toc_n == 6 and body_n >= 20, (toc_n, body_n, Counter(s.get("reason") for s in segs))
+    assert not any("感谢" in s["text"] for s in segs if not s["excluded"]), "目录区终点判错导致致谢漏进正文"
 
     body = "本研究围绕城市交通流量预测问题展开系统分析，结合历史观测数据与多源外部因素构建预测模型，并在多个真实路网上验证了方法的有效性与稳定性。" * 2
     chapters = [("第1章 绪论", "引言"), ("第2章 研究方法", "方法"), ("第3章 实验分析", "实验"), ("第4章 结论与展望", "结论")]
