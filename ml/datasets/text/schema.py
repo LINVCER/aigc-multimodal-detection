@@ -55,6 +55,13 @@ AUGMENTS: tuple[str, ...] = (
     "mixcase",           # 句级人机拼接，label=1，用于 mixed evals
 )
 
+# 各来源 meta 必填字段，validate_dataset 按 origin 校验；meta 不进训练，只用于回溯原文与防泄漏切分
+#   thesis：file / md5 定位原文件，page_start / page_end 回到 PDF 页，section 章节，year 核 ChatGPT 前；
+#           school 可选，有值时 validate_dataset 校验评测集与训练集的学校不重叠
+REQUIRED_META: dict[str, tuple[str, ...]] = {
+    "thesis": ("file", "md5", "page_start", "page_end", "section", "year"),
+}
+
 # 长度口径统一在 ml/common/constants.py（推理侧同一份）
 from ml.common.constants import MAX_CHARS, MIN_CHARS  # noqa: E402,F401
 
