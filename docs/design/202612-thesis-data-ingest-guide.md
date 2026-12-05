@@ -105,9 +105,9 @@ python -m ml.datasets.text.ingest_thesis --in ml/datasets/text/raw/thesis/train 
 | CSL | Apache 2.0 | 训练（人类锚点 + 生成种子） | `--sources csl` |
 | M4（中文子集） | Apache 2.0 | 训练 + 溯源 | `--sources m4` |
 | CHEAT | 研究用 | **只评不训**（默认），拿到商业授权后才能 `--cheat-into-train` | 邮件申请后放 `raw/cheat/` |
-| MAGE | 研究用 | 暂不用：英文数据集，且 `build_dataset` 未接入 | — |
+| MAGE | 研究用 | 暂不做：英文数据集，与中文检测不对口 | — |
 
-`dataset-build-plan.md` 里把 CHEAT 列为 L1 训练主推，以本节为准：商业授权到手前不进训练。
+`dataset-build-plan.md` 已按本节口径同步。
 
 ## 9. W1–2 检查清单
 
