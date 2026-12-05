@@ -70,7 +70,9 @@ python -m ml.datasets.text.build_surface_baseline \
 
 公开集里没有一篇完整真论文，评测出的「学术假阳率」没有说服力。把真实学位论文解析成人类负样本，先给现有模型出一个基线数字：**规范学术写作被判 AI 的比例**。
 
-**准备**：论文放 `ml/datasets/text/raw/thesis/`（pdf / docx / txt，不入 git），建议附 `manifest.csv`：
+来源授权、训练 / 评测切分、清单字段、入库后检查见 [`docs/design/202612-thesis-data-ingest-guide.md`](../../../docs/design/202612-thesis-data-ingest-guide.md)。
+
+**准备**：论文放 `ml/datasets/text/raw/thesis/`（pdf / docx / txt，不入 git），附 `manifest.csv`：
 
 ```csv
 file,scenario,year,names
@@ -78,8 +80,10 @@ zhang_2021.pdf,academic_master,2021,张三;李四
 wang_2019.docx,academic_phd,2019,
 ```
 
-- `year` 必须 ≤ 2022（ChatGPT 之前才算纯人类样本，`--max-year` 之后的会被跳过）
+- `year` 必填且 ≤ 2022（ChatGPT 之前才算纯人类样本）；缺年份或晚于 `--max-year` 的整篇跳过，`--allow-missing-year` 可放开缺年份
 - `names` 是要打码的作者 / 导师姓名；手机 / 邮箱 / 身份证 / 学号由 `clean_text` 统一打码；封面、声明、授权书、目录、参考文献、致谢整段丢弃
+- 中文占比低于 `--min-zh-ratio`（默认 0.5）的段排除，挡掉英文摘要
+- `--max-paras-per-doc N` 按章节分层随机抽 N 段（`--seed` 固定结果），不是取前 N 段
 - 解析依赖：`pip install pymupdf python-docx`（没有 pymupdf 时退到 pypdf）
 
 **跑基线**：

@@ -16,9 +16,14 @@
     # 作训练用人类样本（split 留空，交给 build_dataset --sources custom 划分）
     python -m ml.datasets.text.ingest_thesis --in raw/thesis --out raw/custom/thesis_human.jsonl --as-train
 
-红线：
-- 论文年份须在 2022 年及以前（ChatGPT 之前），--max-year 之后的文件会被跳过并计数
+    # 离线自测（不读真实论文）
+    python -m ml.datasets.text.ingest_thesis --selftest
+
+红线（使用规范见 docs/design/202612-thesis-data-ingest-guide.md）：
+- 论文年份须在 2022 年及以前（ChatGPT 之前）；清单缺年份或年份晚于 --max-year 的文件一律跳过并计数
 - PII：复用 build_dataset.clean_text（手机 / 邮箱 / 身份证 / 学号），再打码清单里给的人名；封面 / 声明 / 授权书 / 目录整段丢弃
+- 中文占比低于 --min-zh-ratio 的段（英文摘要等）排除，原因记 non_chinese
+- --max-paras-per-doc 按章节分层随机抽样，不取前 N 段（否则只剩摘要和绪论）
 - 数据不入 git；本脚本只在本地跑
 """
 from __future__ import annotations
@@ -28,9 +33,10 @@ import csv
 import json
 import logging
 import os
+import random
 import re
 import statistics
-from collections import Counter
+from collections import Counter, defaultdict
 
 from ml.datasets.text.build_dataset import clean_text
 from ml.datasets.text.schema import MAX_CHARS, MIN_CHARS, SCENARIOS, TextSample, content_hash, write_jsonl
@@ -239,6 +245,58 @@ def mask_names(text: str, names: list[str]) -> str:
     return text
 
 
+YEAR_RE = re.compile(r"(19|20)\d{2}")
+CJK_RE = re.compile(r"[一-鿿]")
+LATIN_RE = re.compile(r"[A-Za-z]")
+
+
+def parse_year(raw: str | None) -> int | None:
+    """从清单 year 列取四位年份，兼容「2021」「2021-06」「2021年」；取不到返回 None。"""
+    m = YEAR_RE.search(raw or "")
+    return int(m.group(0)) if m else None
+
+
+def zh_ratio(text: str) -> float:
+    """汉字 /（汉字 + 拉丁字母）；数字、公式符号、标点不计入分母，避免理工科正文被误杀。"""
+    cjk = len(CJK_RE.findall(text))
+    latin = len(LATIN_RE.findall(text))
+    return cjk / (cjk + latin) if cjk + latin else 0.0
+
+
+def sample_by_section(samples: list[TextSample], k: int, seed: int) -> list[TextSample]:
+    """
+    每篇最多保留 k 段：k 不少于章节数时每章先保 1 段，余额按各章段数比例（最大余数法）分配，章内随机抽。
+    随机种子由 seed + doc_id 决定，同一篇重跑结果一致；输出保持原文段落顺序。
+    """
+    if k <= 0 or len(samples) <= k:
+        return samples
+    rng = random.Random(f"{seed}:{samples[0].doc_id}")
+    by_sec: dict[str, list[int]] = defaultdict(list)
+    for i, s in enumerate(samples):
+        by_sec[s.meta.get("section") or "正文"].append(i)
+    secs = sorted(by_sec, key=lambda x: by_sec[x][0])
+    quota = {sec: (1 if k >= len(secs) else 0) for sec in secs}
+    rest = k - sum(quota.values())
+    pool = {sec: len(by_sec[sec]) - quota[sec] for sec in secs}
+    total = sum(pool.values())
+    if rest > 0 and total > 0:
+        exact = {sec: rest * pool[sec] / total for sec in secs}
+        for sec in secs:
+            quota[sec] += int(exact[sec])
+        left = k - sum(quota.values())
+        for sec in sorted(secs, key=lambda x: exact[x] - int(exact[x]), reverse=True):
+            if left <= 0:
+                break
+            if quota[sec] < len(by_sec[sec]):
+                quota[sec] += 1
+                left -= 1
+    picked: list[int] = []
+    for sec in secs:
+        idx = by_sec[sec]
+        picked += rng.sample(idx, min(quota[sec], len(idx)))
+    return [samples[i] for i in sorted(picked)]
+
+
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
@@ -269,6 +327,9 @@ def ingest_file(path: str, meta_row: dict, args: argparse.Namespace, seen: set[s
             continue
         stat["body"] += 1
         text = mask_names(clean_text(m["text"]), names)
+        if zh_ratio(text) < args.min_zh_ratio:
+            stat["excluded"]["non_chinese"] += 1
+            continue
         if len(text) < MIN_CHARS:
             stat["short"] += 1
             continue
@@ -289,16 +350,80 @@ def ingest_file(path: str, meta_row: dict, args: argparse.Namespace, seen: set[s
     return samples, stat
 
 
+def _selftest() -> None:
+    """离线自测：造一篇 TXT 论文走完整入库链路，校验排除、语言过滤、年份拦截与分层抽样。"""
+    import sys
+    import tempfile
+
+    assert parse_year("2021") == 2021 and parse_year("2021-06") == 2021 and parse_year("2019年") == 2019
+    assert parse_year("") is None and parse_year(None) is None and parse_year("未知") is None
+    assert zh_ratio("本文提出一种基于注意力机制的方法") == 1.0
+    assert zh_ratio("This paper proposes a novel attention-based method.") == 0.0
+    assert zh_ratio("采用 ResNet-50 作为骨干网络，学习率设为 0.001，训练 100 轮后在验证集上取得最优结果。") > 0.5
+
+    body = "本研究围绕城市交通流量预测问题展开系统分析，结合历史观测数据与多源外部因素构建预测模型，并在多个真实路网上验证了方法的有效性与稳定性。" * 2
+    sections = ["摘要", "引言", "方法", "实验", "结论"]
+    lines = ["学位论文原创性声明", "作者签名：张三", "Abstract",
+             "This thesis studies traffic flow prediction with deep learning models and evaluates them on real road networks in several cities."]
+    for sec in sections:
+        lines.append(sec)
+        n = 12 if sec in ("方法", "实验") else 3
+        lines += [f"{sec}部分第{i}段，张三指出：{body}" for i in range(n)]
+    lines += ["参考文献", "[1] 李四. 交通流量预测综述[J]. 交通学报, 2019."]
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "thesis")
+        os.makedirs(src)
+        for fname in ("ok.txt", "late.txt", "noyear.txt"):
+            with open(os.path.join(src, fname), "w", encoding="utf-8") as f:
+                f.write("\n\n".join(lines))
+        manifest = os.path.join(d, "manifest.csv")
+        with open(manifest, "w", encoding="utf-8") as f:
+            f.write("file,scenario,year,names\nok.txt,academic_master,2021-06,张三;李四\nlate.txt,academic_master,2023,\nnoyear.txt,academic_master,,\n")
+        out = os.path.join(d, "out.jsonl")
+        argv = sys.argv
+        sys.argv = ["ingest_thesis", "--in", src, "--manifest", manifest, "--out", out, "--max-paras-per-doc", "10"]
+        try:
+            main()
+        finally:
+            sys.argv = argv
+        with open(os.path.splitext(out)[0] + ".stats.json", encoding="utf-8") as f:
+            st = json.load(f)
+        with open(out, encoding="utf-8") as f:
+            rows = [json.loads(x) for x in f if x.strip()]
+
+    assert st["files"] == 1 and st["skipped_year"] == 1 and st["skipped_no_year"] == 1, st
+    assert len(rows) == 10, len(rows)
+    assert all(r["label"] == 0 and r["split"] == "eval_real_thesis" for r in rows)
+    assert not any("张三" in r["text"] for r in rows), "人名未打码"
+    assert not any("thesis studies" in r["text"] for r in rows), "英文摘要未排除"
+    secs = Counter(r["meta"]["section"] for r in rows)
+    assert set(secs) == set(sections), f"分层抽样没覆盖全部章节：{secs}"
+    assert st["per_file"][0]["excluded"].get("non_chinese") == 1, st["per_file"][0]["excluded"]
+    print(f"ingest_thesis selftest ok：{len(rows)} 段，章节分布 {dict(secs)}，年份拦截 2 篇")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--in", dest="inp", required=True, help="论文目录（递归扫 pdf / docx / txt）")
-    p.add_argument("--out", required=True, help="输出 jsonl")
+    p.add_argument("--in", dest="inp", help="论文目录（递归扫 pdf / docx / txt）")
+    p.add_argument("--out", help="输出 jsonl")
     p.add_argument("--manifest", default=None, help="CSV：file,scenario,year,names；缺省全部用 --scenario")
     p.add_argument("--scenario", default="academic_master", help="清单未指定时的默认场景")
     p.add_argument("--max-year", type=int, default=2022, help="超过该年份的论文跳过（ChatGPT 之后不能当纯人类样本）")
     p.add_argument("--as-train", action="store_true", help="split 留空作训练用人类样本，而不是评测集")
-    p.add_argument("--max-paras-per-doc", type=int, default=0, help="每篇最多保留段数，0 不限（防长论文淹没统计）")
+    p.add_argument("--max-paras-per-doc", type=int, default=0,
+                   help="每篇最多保留段数，按章节分层随机抽；0 不限（防长论文淹没统计）")
+    p.add_argument("--seed", type=int, default=42, help="分层抽样随机种子")
+    p.add_argument("--min-zh-ratio", type=float, default=0.5,
+                   help="汉字 /（汉字 + 拉丁字母）低于该值的段排除，挡掉英文摘要")
+    p.add_argument("--allow-missing-year", action="store_true",
+                   help="允许清单没有年份的论文入库（默认跳过：无法确认写于 ChatGPT 之前）")
+    p.add_argument("--selftest", action="store_true", help="离线自测，不读真实论文")
     args = p.parse_args()
+    if args.selftest:
+        _selftest()
+        return
+    if not args.inp or not args.out:
+        p.error("--in 与 --out 必填")
 
     manifest = load_manifest(args.manifest)
     files = sorted(
@@ -312,12 +437,17 @@ def main() -> None:
     all_samples: list[TextSample] = []
     stats: list[dict] = []
     skipped_year = 0
+    skipped_no_year = 0
     for path in files:
         row = manifest.get(os.path.basename(path), {})
-        y = row.get("year")
-        if y and y.strip().isdigit() and int(y) > args.max_year:
+        year = parse_year(row.get("year"))
+        if year is None and not args.allow_missing_year:
+            skipped_no_year += 1
+            log.warning("跳过 %s：清单里没有年份，无法确认写于 ChatGPT 之前", os.path.basename(path))
+            continue
+        if year is not None and year > args.max_year:
             skipped_year += 1
-            log.warning("跳过 %s：年份 %s 晚于 %d", os.path.basename(path), y, args.max_year)
+            log.warning("跳过 %s：年份 %s 晚于 %d", os.path.basename(path), year, args.max_year)
             continue
         try:
             samples, st = ingest_file(path, row, args, seen)
@@ -325,8 +455,9 @@ def main() -> None:
             log.error("解析失败 %s: %s", path, e)
             continue
         if args.max_paras_per_doc and len(samples) > args.max_paras_per_doc:
-            samples = samples[: args.max_paras_per_doc]
+            samples = sample_by_section(samples, args.max_paras_per_doc, args.seed)
             st["kept"] = len(samples)
+            st["by_section"] = Counter(s.meta.get("section") for s in samples)
         all_samples.extend(samples)
         st["excluded"] = dict(st["excluded"])
         st["by_section"] = dict(st["by_section"])
@@ -338,7 +469,7 @@ def main() -> None:
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     n = write_jsonl(args.out, all_samples)
     summary = {
-        "files": len(stats), "skipped_year": skipped_year, "samples": n,
+        "files": len(stats), "skipped_year": skipped_year, "skipped_no_year": skipped_no_year, "samples": n,
         "by_section": dict(sum((Counter(s["by_section"]) for s in stats), Counter())),
         "by_scenario": dict(Counter(s.scenario for s in all_samples)),
         "docs_without_manifest_year": sum(1 for s in stats if not s["year"]),
