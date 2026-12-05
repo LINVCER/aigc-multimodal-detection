@@ -1,0 +1,163 @@
+{
+  "schema_version": 1,
+  "snapshot": "pre_master3_extraction",
+  "snapshot_note": "3,214 files / 1,999 distinct; before extracting the 99 missing master3 PDFs. Current after extraction: 3,313 / 2,098.",
+  "source_csv": "source_attribution_summary.csv",
+  "rows": [
+    {
+      "metric": "data_files",
+      "value": 3214,
+      "note": "data 当前文件数"
+    },
+    {
+      "metric": "data_distinct",
+      "value": 1999,
+      "note": "data 按 MD5 去重篇数"
+    },
+    {
+      "metric": "wang_zip_count",
+      "value": 13,
+      "note": "王的 ZIP 数"
+    },
+    {
+      "metric": "wang_entries",
+      "value": 1440,
+      "note": "王内层 PDF 数"
+    },
+    {
+      "metric": "wang_distinct",
+      "value": 1438,
+      "note": "王按 MD5 去重篇数"
+    },
+    {
+      "metric": "wang_in_data_distinct",
+      "value": 1339,
+      "note": "王的内容已在 data 中的篇数"
+    },
+    {
+      "metric": "wang_outside_data_distinct",
+      "value": 99,
+      "note": "王有、data 无的篇数"
+    },
+    {
+      "metric": "wang_missing_files",
+      "value": 99,
+      "note": "王有、data 无的文件条数"
+    },
+    {
+      "metric": "data_from_wang_distinct",
+      "value": 1339,
+      "note": "data 中可由王解释的篇数"
+    },
+    {
+      "metric": "data_not_from_wang_distinct",
+      "value": 660,
+      "note": "data 中王未覆盖的篇数（扣除法：另一个人）"
+    },
+    {
+      "metric": "dir_137_distinct",
+      "value": 494,
+      "note": "137硕士 内容篇数"
+    },
+    {
+      "metric": "dir_137_in_wang",
+      "value": 205,
+      "note": "137硕士 中同时存在于王的篇数"
+    },
+    {
+      "metric": "dir_137_not_in_wang",
+      "value": 289,
+      "note": "137硕士 中王未覆盖的篇数"
+    },
+    {
+      "metric": "dir_master2_distinct",
+      "value": 509,
+      "note": "硕士_2 内容篇数"
+    },
+    {
+      "metric": "dir_master2_in_wang",
+      "value": 270,
+      "note": "硕士_2 中同时存在于王的篇数"
+    },
+    {
+      "metric": "dir_master2_not_in_wang",
+      "value": 239,
+      "note": "硕士_2 中王未覆盖的篇数"
+    },
+    {
+      "metric": "other_union_distinct",
+      "value": 750,
+      "note": "137硕士 ∪ 硕士_2 内容篇数"
+    },
+    {
+      "metric": "overlap_wang_other_distinct",
+      "value": 367,
+      "note": "两人内容重叠篇数"
+    },
+    {
+      "metric": "overlap_wang_other_data_files",
+      "value": 843,
+      "note": "重叠内容在 data 的文件数"
+    },
+    {
+      "metric": "overlap_wang_other_wang_entries",
+      "value": 367,
+      "note": "重叠内容在王的 ZIP 文件数"
+    },
+    {
+      "metric": "data_wang_only_distinct",
+      "value": 972,
+      "note": "data 中仅王覆盖的篇数"
+    },
+    {
+      "metric": "data_other_only_distinct",
+      "value": 383,
+      "note": "data 中仅其他来源覆盖的篇数"
+    },
+    {
+      "metric": "data_neither_distinct",
+      "value": 277,
+      "note": "data 中两边都未覆盖的篇数"
+    },
+    {
+      "metric": "wang_exclusive_all",
+      "value": 1071,
+      "note": "王相对另一人的唯一篇数（含未解压）"
+    },
+    {
+      "metric": "wang_exclusive_in_data",
+      "value": 972,
+      "note": "王唯一且已在 data 的篇数"
+    },
+    {
+      "metric": "wang_exclusive_missing",
+      "value": 99,
+      "note": "王唯一且未解压的篇数"
+    },
+    {
+      "metric": "other_exclusive_distinct",
+      "value": 383,
+      "note": "另一人净唯一篇数（排除王后）"
+    },
+    {
+      "metric": "data_not_wang_137",
+      "value": 289,
+      "note": "data 中非王且属于137硕士的篇数"
+    },
+    {
+      "metric": "data_not_wang_master2",
+      "value": 239,
+      "note": "data 中非王且属于硕士_2的篇数"
+    },
+    {
+      "metric": "data_not_wang_union",
+      "value": 383,
+      "note": "data 中非王但属于137/硕士_2的篇数"
+    },
+    {
+      "metric": "data_not_wang_neither",
+      "value": 277,
+      "note": "data 中非王且不属于137/硕士_2的篇数"
+    }
+  ]
+}

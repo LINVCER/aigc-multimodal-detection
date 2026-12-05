@@ -1,0 +1,62 @@
+{
+  "generated_at": "2026-11-29T01:30:13+0800",
+  "root": "E:\\大创论文\\data",
+  "total_files": 2705,
+  "total_bytes": 26221955481,
+  "distinct_contents": 1864,
+  "distinct_readable": 1812,
+  "distinct_unreadable": 52,
+  "redundant_copies": 841,
+  "duplicate_groups": 772,
+  "duplicate_files_in_groups": 1613,
+  "md5_failed": 0,
+  "year": {
+    "determined": 563,
+    "by_confidence": {
+      "high": 126,
+      "medium": 437,
+      "low": 0,
+      "none": 1301
+    },
+    "undetermined": 1301,
+    "le_2022": 560,
+    "gt_2022": 3,
+    "min": 1982,
+    "max": 2024
+  },
+  "degree": {
+    "phd": 426,
+    "master": 847,
+    "unknown": 591
+  },
+  "name_collisions": {
+    "groups": 9,
+    "names": [
+      "上市公司财务分析.pdf",
+      "上市公司财务报表分析.pdf",
+      "中国个人所得税制度改革研究.pdf",
+      "中国特色社会主义核心价值观研究.pdf",
+      "人民币汇率变动对我国进出口贸易的影响分析.pdf",
+      "基于B_S架构的高校二手网络交易平台的设计与实现.pdf",
+      "我国上市公司会计信息披露问题研究.pdf",
+      "我国中小企业内部控制问题研究.pdf",
+      "我国中小企业融资问题研究.pdf"
+    ]
+  },
+  "manifest": {
+    "path": "ml/datasets/text/raw/thesis/manifest.csv",
+    "rows": 433,
+    "scenarios": {
+      "academic_master": 320,
+      "academic_phd": 113
+    },
+    "year_min": 1990,
+    "year_max": 2022,
+    "skipped": {
+      "year_unresolved": 829,
+      "scenario_unknown": 591,
+      "year_gt_2022": 3,
+      "name_collision": 8
+    }
+  }
+}

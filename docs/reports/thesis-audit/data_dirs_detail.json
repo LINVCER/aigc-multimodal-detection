@@ -1,0 +1,152 @@
+{
+  "schema_version": 1,
+  "snapshot": "pre_master3_extraction",
+  "snapshot_note": "3,214 files / 1,999 distinct; before extracting the 99 missing master3 PDFs. Current after extraction: 3,313 / 2,098.",
+  "source_csv": "data_dirs_detail.csv",
+  "rows": [
+    {
+      "dir": "博士1",
+      "batch": "E原始14目录",
+      "files": 51,
+      "distinct_contents": 51,
+      "duplicate_files_within_dir": 0,
+      "unique_to_dir": 18,
+      "shared_with_other_dirs": 33
+    },
+    {
+      "dir": "博士4",
+      "batch": "E原始14目录",
+      "files": 78,
+      "distinct_contents": 78,
+      "duplicate_files_within_dir": 0,
+      "unique_to_dir": 21,
+      "shared_with_other_dirs": 57
+    },
+    {
+      "dir": "博士5",
+      "batch": "E原始14目录",
+      "files": 66,
+      "distinct_contents": 66,
+      "duplicate_files_within_dir": 0,
+      "unique_to_dir": 21,
+      "shared_with_other_dirs": 45
+    },
+    {
+      "dir": "博士6",
+      "batch": "E原始14目录",
+      "files": 64,
+      "distinct_contents": 64,
+      "duplicate_files_within_dir": 0,
+      "unique_to_dir": 18,
+      "shared_with_other_dirs": 46
+    },
+    {
+      "dir": "博士7",
+      "batch": "E原始14目录",
+      "files": 74,
+      "distinct_contents": 73,
+      "duplicate_files_within_dir": 1,
+      "unique_to_dir": 23,
+      "shared_with_other_dirs": 50
+    },
+    {
+      "dir": "博士8",
+      "batch": "E原始14目录",
+      "files": 8,
+      "distinct_contents": 8,
+      "duplicate_files_within_dir": 0,
+      "unique_to_dir": 2,
+      "shared_with_other_dirs": 6
+    },
+    {
+      "dir": "博士_1",
+      "batch": "E原始14目录",
+      "files": 166,
+      "distinct_contents": 166,
+      "duplicate_files_within_dir": 0,
+      "unique_to_dir": 61,
+      "shared_with_other_dirs": 105
+    },
+    {
+      "dir": "博士_2",
+      "batch": "E原始14目录",
+      "files": 168,
+      "distinct_contents": 168,
+      "duplicate_files_within_dir": 0,
+      "unique_to_dir": 59,
+      "shared_with_other_dirs": 109
+    },
+    {
+      "dir": "博士_3",
+      "batch": "E原始14目录",
+      "files": 168,
+      "distinct_contents": 168,
+      "duplicate_files_within_dir": 0,
+      "unique_to_dir": 66,
+      "shared_with_other_dirs": 102
+    },
+    {
+      "dir": "硕士1",
+      "batch": "E原始14目录",
+      "files": 180,
+      "distinct_contents": 180,
+      "duplicate_files_within_dir": 0,
+      "unique_to_dir": 74,
+      "shared_with_other_dirs": 106
+    },
+    {
+      "dir": "硕士2",
+      "batch": "E原始14目录",
+      "files": 259,
+      "distinct_contents": 259,
+      "duplicate_files_within_dir": 0,
+      "unique_to_dir": 98,
+      "shared_with_other_dirs": 161
+    },
+    {
+      "dir": "硕士4",
+      "batch": "E原始14目录",
+      "files": 200,
+      "distinct_contents": 200,
+      "duplicate_files_within_dir": 0,
+      "unique_to_dir": 96,
+      "shared_with_other_dirs": 104
+    },
+    {
+      "dir": "硕士5",
+      "batch": "E原始14目录",
+      "files": 220,
+      "distinct_contents": 219,
+      "duplicate_files_within_dir": 1,
+      "unique_to_dir": 109,
+      "shared_with_other_dirs": 110
+    },
+    {
+      "dir": "硕士_1",
+      "batch": "E原始14目录",
+      "files": 509,
+      "distinct_contents": 509,
+      "duplicate_files_within_dir": 0,
+      "unique_to_dir": 135,
+      "shared_with_other_dirs": 374
+    },
+    {
+      "dir": "137硕士",
+      "batch": "137硕士批次",
+      "files": 494,
+      "distinct_contents": 494,
+      "duplicate_files_within_dir": 0,
+      "unique_to_dir": 0,
+      "shared_with_other_dirs": 494
+    },
+    {
+      "dir": "硕士_2",
+      "batch": "硕士_2新增批次",
+      "files": 509,
+      "distinct_contents": 509,
+      "duplicate_files_within_dir": 0,
+      "unique_to_dir": 135,
+      "shared_with_other_dirs": 374
+    }
+  ]
+}

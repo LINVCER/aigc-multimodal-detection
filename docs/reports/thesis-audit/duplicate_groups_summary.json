@@ -1,0 +1,274 @@
+{
+  "generated_at": "2026-12-05T11:41:46+0800",
+  "root": "E:\\大创论文\\data",
+  "total_files": 3214,
+  "distinct_contents": 1999,
+  "redundant_copies": 1215,
+  "duplicate_groups": 1064,
+  "singleton_contents": 935,
+  "files_in_duplicate_groups": 2279,
+  "sum_group_files": 2279,
+  "sum_group_duplicates": 1215,
+  "check_expected": {
+    "distinct_1999": true,
+    "redundant_1215": true,
+    "sum_files_3214": true
+  },
+  "duplicate_files_by_dir": {
+    "硕士_2": 374,
+    "137硕士": 241,
+    "硕士2": 137,
+    "硕士1": 78,
+    "硕士5": 76,
+    "硕士4": 70,
+    "博士4": 57,
+    "博士7": 51,
+    "博士6": 46,
+    "博士_3": 32,
+    "博士_2": 27,
+    "博士_1": 20,
+    "博士8": 6
+  },
+  "canonical_by_dir": {
+    "硕士_1": 374,
+    "137硕士": 253,
+    "博士_1": 85,
+    "博士_2": 82,
+    "博士_3": 70,
+    "博士5": 45,
+    "硕士5": 36,
+    "硕士4": 34,
+    "博士1": 33,
+    "硕士1": 28,
+    "硕士2": 24
+  },
+  "groups_by_primary_dup_source": {
+    "硕士_2": 292,
+    "137硕士": 241,
+    "硕士2": 120,
+    "硕士1": 62,
+    "硕士5": 60,
+    "博士4": 57,
+    "硕士4": 51,
+    "博士7": 50,
+    "博士6": 46,
+    "博士_3": 32,
+    "博士_2": 27,
+    "博士_1": 20,
+    "博士8": 6
+  },
+  "top_cross_dir_patterns": [
+    {
+      "canonical_dir": "137硕士",
+      "duplicate_dir": "硕士_2",
+      "files": 253
+    },
+    {
+      "canonical_dir": "硕士_1",
+      "duplicate_dir": "137硕士",
+      "files": 241
+    },
+    {
+      "canonical_dir": "硕士_1",
+      "duplicate_dir": "硕士4",
+      "files": 54
+    },
+    {
+      "canonical_dir": "硕士_1",
+      "duplicate_dir": "硕士1",
+      "files": 51
+    },
+    {
+      "canonical_dir": "硕士_1",
+      "duplicate_dir": "硕士5",
+      "files": 51
+    },
+    {
+      "canonical_dir": "硕士_1",
+      "duplicate_dir": "硕士2",
+      "files": 45
+    },
+    {
+      "canonical_dir": "硕士5",
+      "duplicate_dir": "硕士_2",
+      "files": 35
+    },
+    {
+      "canonical_dir": "硕士4",
+      "duplicate_dir": "硕士_2",
+      "files": 34
+    },
+    {
+      "canonical_dir": "硕士1",
+      "duplicate_dir": "硕士_2",
+      "files": 28
+    },
+    {
+      "canonical_dir": "137硕士",
+      "duplicate_dir": "硕士1",
+      "files": 27
+    },
+    {
+      "canonical_dir": "博士_1",
+      "duplicate_dir": "硕士2",
+      "files": 27
+    },
+    {
+      "canonical_dir": "博士_2",
+      "duplicate_dir": "硕士2",
+      "files": 26
+    },
+    {
+      "canonical_dir": "137硕士",
+      "duplicate_dir": "硕士5",
+      "files": 24
+    },
+    {
+      "canonical_dir": "博士_3",
+      "duplicate_dir": "硕士2",
+      "files": 24
+    },
+    {
+      "canonical_dir": "硕士2",
+      "duplicate_dir": "硕士_2",
+      "files": 24
+    },
+    {
+      "canonical_dir": "博士_2",
+      "duplicate_dir": "博士4",
+      "files": 23
+    },
+    {
+      "canonical_dir": "博士_1",
+      "duplicate_dir": "博士4",
+      "files": 21
+    },
+    {
+      "canonical_dir": "博士_1",
+      "duplicate_dir": "博士7",
+      "files": 21
+    },
+    {
+      "canonical_dir": "博士5",
+      "duplicate_dir": "博士_3",
+      "files": 19
+    },
+    {
+      "canonical_dir": "137硕士",
+      "duplicate_dir": "硕士4",
+      "files": 16
+    }
+  ],
+  "largest_groups": [
+    {
+      "md5": "01a2f3e72aab61cd30125424fa50446c",
+      "n_files": 3,
+      "canonical": "137硕士\\博士伦制药公司应收账款管理研究.pdf",
+      "primary_dup_source": "硕士1",
+      "source_dirs": {
+        "137硕士": 1,
+        "硕士1": 1,
+        "硕士_2": 1
+      }
+    },
+    {
+      "md5": "045248a9b274d4c9b28abe689937e543",
+      "n_files": 3,
+      "canonical": "137硕士\\幼儿园语言教学活动中的师幼互动状况.pdf",
+      "primary_dup_source": "硕士5",
+      "source_dirs": {
+        "137硕士": 1,
+        "硕士5": 1,
+        "硕士_2": 1
+      }
+    },
+    {
+      "md5": "066b43f11d3ba7f6286bd146a8b6de4e",
+      "n_files": 3,
+      "canonical": "137硕士\\关联方交易舞弊及其审计对策研究.pdf",
+      "primary_dup_source": "硕士2",
+      "source_dirs": {
+        "137硕士": 1,
+        "硕士2": 1,
+        "硕士_2": 1
+      }
+    },
+    {
+      "md5": "07161c89d8618714e8ae2598352f3399",
+      "n_files": 3,
+      "canonical": "硕士_1\\我国中小企业融资问题及对策研究.pdf",
+      "primary_dup_source": "137硕士",
+      "source_dirs": {
+        "137硕士": 1,
+        "硕士4": 1,
+        "硕士_1": 1
+      }
+    },
+    {
+      "md5": "095fb097e724ef6743bfd15d52102ac7",
+      "n_files": 3,
+      "canonical": "硕士_1\\斯图亚特·霍尔“编码与解码”理论的研究.pdf",
+      "primary_dup_source": "137硕士",
+      "source_dirs": {
+        "137硕士": 1,
+        "硕士4": 1,
+        "硕士_1": 1
+      }
+    },
+    {
+      "md5": "0aa5225efaab4ab4d760002901366ca1",
+      "n_files": 3,
+      "canonical": "137硕士\\任务型阅读法在初中英语阅读教学中的应用研究.pdf",
+      "primary_dup_source": "硕士4",
+      "source_dirs": {
+        "137硕士": 1,
+        "硕士4": 1,
+        "硕士_2": 1
+      }
+    },
+    {
+      "md5": "0b06daabd926ecb25fbdf37661b7b159",
+      "n_files": 3,
+      "canonical": "硕士_1\\基于深度学习的人脸识别方法的研究.pdf",
+      "primary_dup_source": "137硕士",
+      "source_dirs": {
+        "137硕士": 1,
+        "硕士2": 1,
+        "硕士_1": 1
+      }
+    },
+    {
+      "md5": "0b95bb5c7c26f614fea252ad1a1b342f",
+      "n_files": 3,
+      "canonical": "硕士_1\\三维激光扫描点云数据处理及应用技术.pdf",
+      "primary_dup_source": "137硕士",
+      "source_dirs": {
+        "137硕士": 1,
+        "硕士4": 1,
+        "硕士_1": 1
+      }
+    },
+    {
+      "md5": "0c656cf8acf2e535227dda3f1af52c9c",
+      "n_files": 3,
+      "canonical": "137硕士\\幼小衔接工作现状的调查研究.pdf",
+      "primary_dup_source": "硕士5",
+      "source_dirs": {
+        "137硕士": 1,
+        "硕士5": 1,
+        "硕士_2": 1
+      }
+    },
+    {
+      "md5": "0c661be895d6f8015515019d0646e9fd",
+      "n_files": 3,
+      "canonical": "137硕士\\4-6岁幼儿不良饮食行为调查研究.pdf",
+      "primary_dup_source": "硕士1",
+      "source_dirs": {
+        "137硕士": 1,
+        "硕士1": 1,
+        "硕士_2": 1
+      }
+    }
+  ]
+}

@@ -1,0 +1,158 @@
+{
+  "schema_version": 1,
+  "snapshot": "pre_master3_extraction",
+  "snapshot_note": "3,214 files / 1,999 distinct; before extracting the 99 missing master3 PDFs. Current after extraction: 3,313 / 2,098.",
+  "source_csv": "attribution_breakdown_by_dir.csv",
+  "rows": [
+    {
+      "category": "other_exclusive",
+      "dir": "137硕士",
+      "distinct_contents": 289,
+      "files": 289
+    },
+    {
+      "category": "other_exclusive",
+      "dir": "硕士_1",
+      "distinct_contents": 144,
+      "files": 144
+    },
+    {
+      "category": "other_exclusive",
+      "dir": "硕士_2",
+      "distinct_contents": 239,
+      "files": 239
+    },
+    {
+      "category": "overlap",
+      "dir": "137硕士",
+      "distinct_contents": 205,
+      "files": 205
+    },
+    {
+      "category": "overlap",
+      "dir": "硕士1",
+      "distinct_contents": 71,
+      "files": 71
+    },
+    {
+      "category": "overlap",
+      "dir": "硕士2",
+      "distinct_contents": 56,
+      "files": 56
+    },
+    {
+      "category": "overlap",
+      "dir": "硕士4",
+      "distinct_contents": 69,
+      "files": 69
+    },
+    {
+      "category": "overlap",
+      "dir": "硕士5",
+      "distinct_contents": 75,
+      "files": 75
+    },
+    {
+      "category": "overlap",
+      "dir": "硕士_1",
+      "distinct_contents": 97,
+      "files": 97
+    },
+    {
+      "category": "overlap",
+      "dir": "硕士_2",
+      "distinct_contents": 270,
+      "files": 270
+    },
+    {
+      "category": "wang_exclusive_in_data",
+      "dir": "博士1",
+      "distinct_contents": 51,
+      "files": 51
+    },
+    {
+      "category": "wang_exclusive_in_data",
+      "dir": "博士4",
+      "distinct_contents": 78,
+      "files": 78
+    },
+    {
+      "category": "wang_exclusive_in_data",
+      "dir": "博士5",
+      "distinct_contents": 66,
+      "files": 66
+    },
+    {
+      "category": "wang_exclusive_in_data",
+      "dir": "博士6",
+      "distinct_contents": 64,
+      "files": 64
+    },
+    {
+      "category": "wang_exclusive_in_data",
+      "dir": "博士7",
+      "distinct_contents": 73,
+      "files": 74
+    },
+    {
+      "category": "wang_exclusive_in_data",
+      "dir": "博士8",
+      "distinct_contents": 8,
+      "files": 8
+    },
+    {
+      "category": "wang_exclusive_in_data",
+      "dir": "博士_1",
+      "distinct_contents": 104,
+      "files": 104
+    },
+    {
+      "category": "wang_exclusive_in_data",
+      "dir": "博士_2",
+      "distinct_contents": 109,
+      "files": 109
+    },
+    {
+      "category": "wang_exclusive_in_data",
+      "dir": "博士_3",
+      "distinct_contents": 101,
+      "files": 101
+    },
+    {
+      "category": "wang_exclusive_in_data",
+      "dir": "硕士1",
+      "distinct_contents": 109,
+      "files": 109
+    },
+    {
+      "category": "wang_exclusive_in_data",
+      "dir": "硕士2",
+      "distinct_contents": 203,
+      "files": 203
+    },
+    {
+      "category": "wang_exclusive_in_data",
+      "dir": "硕士4",
+      "distinct_contents": 131,
+      "files": 131
+    },
+    {
+      "category": "wang_exclusive_in_data",
+      "dir": "硕士5",
+      "distinct_contents": 144,
+      "files": 145
+    },
+    {
+      "category": "wang_exclusive_in_data",
+      "dir": "硕士_1",
+      "distinct_contents": 178,
+      "files": 178
+    },
+    {
+      "category": "wang_exclusive_missing",
+      "dir": "(data 中不存在)",
+      "distinct_contents": 99,
+      "files": 99
+    }
+  ]
+}

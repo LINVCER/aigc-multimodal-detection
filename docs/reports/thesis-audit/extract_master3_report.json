@@ -1,0 +1,28 @@
+{
+  "generated_at": "2026-12-05T11:58:08+0800",
+  "source_zip": "E:\\大创论文\\王\\硕士3.zip",
+  "target_dir": "E:\\大创论文\\data\\硕士3",
+  "before": {
+    "files": 3214,
+    "bytes": 28890155134,
+    "distinct_contents": 1999
+  },
+  "after": {
+    "files": 3313,
+    "bytes": 29352254373,
+    "distinct_contents": 2098
+  },
+  "new": {
+    "files": 99,
+    "bytes": 462099239,
+    "distinct_contents": 99
+  },
+  "checks": {
+    "new_files_exactly_99": true,
+    "new_hashes_disjoint_from_existing": true,
+    "new_hashes_distinct": true,
+    "existing_size_mtime_unchanged": true,
+    "existing_md5_unchanged": true,
+    "after_distinct_2098": true
+  }
+}

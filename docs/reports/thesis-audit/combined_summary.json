@@ -1,0 +1,43 @@
+{
+ "original_e": {
+  "files": 2211,
+  "bytes": 23735501803,
+  "distinct_contents": 1693,
+  "parseable_distinct": 1690,
+  "readable_distinct": 1644,
+  "year_known": 572,
+  "year_le2022": 571
+ },
+ "g150": {
+  "files": 150,
+  "bytes": 2305540647,
+  "exact_matches_in_e": 150,
+  "new": 0,
+  "scanned": 3,
+  "year_known": 51,
+  "year_le2022": 51
+ },
+ "m137": {
+  "files": 494,
+  "bytes": 2486453678,
+  "exact_matches_in_e": 323,
+  "new": 171,
+  "new_readable": 168,
+  "new_scanned": 3,
+  "year_known_all": 214,
+  "year_known_new": 80,
+  "year_le2022_new": 78
+ },
+ "after_move": {
+  "data_files": 2705,
+  "data_bytes": 26221955481,
+  "distinct_contents": 1864,
+  "distinct_valid": 1861,
+  "distinct_readable": 1812,
+  "year_verified_le2022": 649,
+  "gap_3000_distinct": 1136,
+  "gap_3000_valid": 1139,
+  "gap_3000_readable": 1188,
+  "gap_3000_year_verified": 2351
+ }
+}

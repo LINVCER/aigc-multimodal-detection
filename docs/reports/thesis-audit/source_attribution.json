@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "snapshot": "pre_master3_extraction",
+  "snapshot_note": "3,214 files / 1,999 distinct; before extracting the 99 missing master3 PDFs. Current after extraction: 3,313 / 2,098.",
+  "source_csv": "source_attribution.csv",
+  "rows": [
+    {
+      "scope": "王（13 ZIP）",
+      "distinct_contents": 1438,
+      "in_data": 1339,
+      "overlap_with_wang": 367,
+      "net_unique": 1071,
+      "note": "data 内唯一 972；另有 99 篇未解压"
+    },
+    {
+      "scope": "另一个人（137硕士 ∪ 硕士_2）",
+      "distinct_contents": 750,
+      "in_data": 750,
+      "overlap_with_wang": 367,
+      "net_unique": 383,
+      "note": "净唯一 383，全部在 data"
+    },
+    {
+      "scope": "data 中两边都未覆盖",
+      "distinct_contents": 277,
+      "in_data": 277,
+      "overlap_with_wang": 0,
+      "net_unique": 277,
+      "note": "既不属王 ZIP，也不属 137/硕士_2，来源待确认"
+    }
+  ]
+}
