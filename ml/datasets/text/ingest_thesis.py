@@ -71,13 +71,15 @@ FRONT_MATTER = re.compile(
     r"(原创性声明|独创性声明|版权使用授权书|使用授权书|使用授权说明|学位论文作者签名|导师签名|签\s*名[:：]|日\s*期[:：]"
     r"|中图分类号|UDC|密\s*级|学校代码|学\s*号[:：]|指导教师[:：]|申请学位|培养单位|答辩委员会|论文提交日期|论文答辩日期"
     r"|本人郑重声明|所呈交的?学位论文|本人完全了解|学位论文作者完全了解|有权保留并向|学位论文使用授权"
-    r"|同意.{0,10}(学校|大学).{0,10}保留|^\s*关键词[:：]|^\s*key\s*words?[:：])",
+    r"|同意.{0,10}(学校|大学).{0,10}保留|^\s*关键词[:：]|^\s*key\s*words?[:：]"
+    r"|本人授权|授权.{0,12}(大学|学院|学校).{0,6}(可以|有权)|复印件和电子版|允许论文被查阅|编入有关数据库"
+    r"|影印、缩印|知识产权.{0,6}归属|保密的学位论文|解密后适用)",
     re.I | re.M)
 TOC_TITLE = re.compile(r"^\s*(目\s*录|contents)\s*$", re.I)
 TOC_LINE = re.compile(r"[.…·]{4,}\s*([0-9]+|[IVXLCivxlc]+)\s*$|^\s*\d+(\.\d+)*\s+\S.{0,40}?\s+\d{1,3}\s*$")
 PAGE_NO = re.compile(r"^\s*[-—–]?\s*(第\s*)?[0-9ivxlcIVXLC]{1,4}\s*(页)?\s*[-—–]?\s*$")
 # 页眉里的校名行，如「重庆大学硕士学位论文」「华东师范大学博士学位论文 3 研究方法」
-SCHOOL_HEADER = re.compile(r"^.{0,20}(大学|学院|研究院|研究所).{0,6}(硕士|博士|学士|专业)?.{0,6}学位论文.{0,30}$")
+SCHOOL_HEADER = re.compile(r"^.{0,20}(大学|学院|研究院|研究所).{0,6}(硕士|博士|学士|专业)?.{0,6}学位论文.{0,60}$")
 
 # 正文区间的起点：摘要标题（或「摘要：……」整段），找不到时退到第一章 / 绪论
 ABSTRACT_START = re.compile(r"^\s*(中\s*文\s*)?摘\s*要\s*([:：].*)?$", re.S)
@@ -97,18 +99,46 @@ HEADING_LIKE = re.compile(r"^\s*(第\s*[一二三四五六七八九十百0-9]+\s
 # PDF 物理行里的编号标题（老排版编号后常无空格：「2.2.2游戏教学现状」「一、研究背景」）。
 # 比 HEADING_LIKE 严：数字编号后须紧跟汉字 / 字母，避免折行到行首的「3.5%」「2019.」被当成标题
 HEADING_LINE = re.compile(
-    r"^\s*(第\s*[一二三四五六七八九十百0-9]+\s*[章节篇]|[一二三四五六七八九十]+\s*[、．.]"
+    r"^\s*(第\s*[一二三四五六七八九十百0-9]+\s*[章节篇]|[一二三四五六七八九十]+\s*[、．.]|[一二三四五六七八九十]+\s+[一-鿿]"
+    r"|[（(][一二三四五六七八九十0-9]{1,3}[）)]\s*[一-鿿A-Za-z]|[①-⑳]\s*[一-鿿]"
     r"|\d+(\.\d+){1,3}(?![\d.%])\s*[一-鿿A-Za-z]|\d+\s*[、．]\s*[一-鿿]|\d+\s+[一-鿿])")
-HEADING_PUNCT = re.compile(r"[，。；！？,;]")
+# 标题可以带逗号（「7.5完善激励机制，提高人力资源管理效率」），但不会带句末标点
+HEADING_PUNCT = re.compile(r"[。；！？;!?]")
+# 着重号（字下的点）被抽成英文句点，夹在汉字 / 引号之间：「明白....“.司马迁原意.....”.」
+EMPHASIS_DOTS = re.compile(r"(?<=[一-鿿“”‘’「」《》])\.+|\.+(?=[一-鿿“”‘’「」《》])")
+# 句末：右引号 / 右括号只有前面紧跟句末标点才算，「…的论文《“围”」不算写完
+SENT_END_RE = re.compile(r"[。！？!?；;…]([”」』）)》]*)$")
+# 参考文献条目行首（回流时在此断开，条目不并进上一段正文）
+REF_LINE_START = re.compile(r"^\s*[\[［]\d{1,4}[\]］]")
+# 页下脚注：行首 ①–⑳，或「1 董秀芳.」这种数字 + 人名 + 标点；须同时带文献特征才认
+FOOTNOTE_START = re.compile(r"^\s*([①-⑳]|\d{1,2}\s*[一-鿿]{2,4}\s*[.．:：,，])")
+REF_CUE = re.compile(r"出版社|[\[［](J|M|D|C|N|EB/OL)[\]］]|学报|杂志|期刊|日报|第\s*\d+\s*[卷期页版]"
+                     r"|(19|20)\d{2}\s*[:：(（,，.年]|pp?\.\s*\d")
+CIRCLED = re.compile(r"[①-⑳]")
+LONE_MARK = re.compile(r"^\s*[①-⑳]+\s*$")
+# 正文里的引用标号 [4] / [2-5] / [1,3]：人类论文才有，留着会成为人机区分的捷径特征，也会被校验当成参考文献残留
+CITE_MARK = re.compile(r"[\[［]\d{1,3}(?:\s*[-–~,，、]\s*\d{1,3})*[\]］]")
+# PDF 抽取：私用区乱码字形丢掉；全角数字 / 字母 / 小数点转半角（编号、表格数字才认得出），中文标点不动
+PRIVATE_USE = re.compile(r"[-]")
+FULLWIDTH_ALNUM = {**{c: c - 0xFEE0 for c in range(0xFF10, 0xFF1A)}, **{c: c - 0xFEE0 for c in range(0xFF21, 0xFF3B)},
+                   **{c: c - 0xFEE0 for c in range(0xFF41, 0xFF5B)}, 0xFF0E: ord(".")}
+# 表格行：去掉行首章节编号后仍有 ≥2 个数值、且不含句末标点
+TABLE_NUM = re.compile(r"(?<![\d.])\d+(?:[.,]\d+)*%?")
 # 目录区最多这么多段：老排版目录无点线、正文又被拆成短行时，靠它兜底不让目录区吞掉全文
 TOC_MAX_PIECES = 150
 
 # 封面 / 文末声明里的姓名字段；字间允许 OCR 留下的空格，但不跨行。
 # 带「姓名 / 签名」的字段冒号可省；裸「作者」「导师」必须带冒号，否则正文「作者指出」会把「指出」当成人名打码
 _NAME_ROLE = r"(?:作\s*者|研\s*究\s*生|指\s*导\s*(?:教\s*师|老\s*师)|(?:副|合\s*作)?\s*导\s*师)"
+# 姓名后面紧跟的下一个字段名 / 职称：抽到这里就停，避免「曾晓冬 指导老师」被当成一个名字
+_NAME_NEXT = (r"(?:指\s*导|导\s*师|作\s*者|研\s*究\s*生|完\s*成|日\s*期|专\s*业|学\s*院|学\s*科|培\s*养|单\s*位"
+              r"|教\s*授|副\s*教|讲\s*师|研\s*究\s*员|职\s*称|学\s*号|年\s*级|班\s*级|签\s*名|论\s*文)")
+# 不带冒号的封面写法（「作 者 曾晓冬」「论文作者 胡楠」「姓 名 袁 仑」）只认行首或空格后的角色词、且后跟空格，
+# 正文「作者指出」不会命中
 NAME_FIELD = re.compile(
-    rf"({_NAME_ROLE}\s*(?:姓\s*名|签\s*名)\s*[:：]?|(?:{_NAME_ROLE}|学\s*位\s*申\s*请\s*人|申\s*请\s*人|[博硕]\s*士\s*生)\s*[:：])"
-    r"[ \t　]*((?:[一-鿿][ \t　]?){2,6})")
+    rf"({_NAME_ROLE}\s*(?:姓\s*名|签\s*名)\s*[:：]?|(?:{_NAME_ROLE}|学\s*位\s*申\s*请\s*人|申\s*请\s*人|[博硕]\s*士\s*生)\s*[:：]"
+    rf"|(?:^|(?<=\s))(?:论\s*文\s*)?(?:{_NAME_ROLE}|姓\s*名)(?=[ \t　]))"
+    rf"[ \t　]*((?:(?!{_NAME_NEXT})[一-鿿][ \t　]?){{2,8}})", re.M)
 NAME_CUT = re.compile(r"(教授|副教授|研究员|副研究员|讲师|博士|硕士|高工|高级工程师|专业|学院|学科|日期|职称|单位|方向|签名|年).*$")
 NAME_STOP = {"姓名", "签名", "日期", "教授", "专业", "学院", "导师", "作者", "本人"}
 
@@ -156,19 +186,90 @@ def extract_pages(path: str) -> list[str]:
         # DOCX 自带段落边界，用空行隔开让后面的切段直接按空行走
         return ["\n\n".join(p.text for p in d.paragraphs)]
     if ext == ".pdf":
+        # 不用 pypdf 兜底：知网 PDF 经 pypdf 抽出来几乎一字一行，切段规则全部失效
         try:
-            import fitz  # PyMuPDF，版式还原更好
-            doc = fitz.open(path)
-            return [page.get_text("text") for page in doc]
-        except ImportError:
-            pass
-        try:
-            from pypdf import PdfReader
+            import fitz  # PyMuPDF
         except ImportError as e:
-            raise SystemExit("解析 PDF 需要 pymupdf 或 pypdf：pip install pymupdf") from e
-        reader = PdfReader(path)
-        return [(page.extract_text() or "") for page in reader.pages]
+            raise SystemExit("解析 PDF 需要 pymupdf：pip install pymupdf") from e
+        with fitz.open(path) as doc:
+            return [page_lines(page) for page in doc]
     raise ValueError(f"不支持的文件类型：{path}")
+
+
+SKIP_REASONS = {"no_names": "清单和封面都没有可打码的姓名", "ocr_noisy": "OCR 噪声段占比过高",
+                "over_excluded": "排除段占比过高", "ocr_layer": "扫描件 OCR 文字层（--reject-ocr-layer）",
+                "low_quality": "质量分低于 --min-quality", "quality_rank": "质量分排名在 --top-docs 之外"}
+
+
+def text_layer_kind(path: str, sample_pages: int = 12) -> str:
+    """
+    判断 PDF 文字层是原生电子版（digital）还是扫描件 OCR 层（ocr）：OCR 层逐字定位，
+    含汉字的文字片段绝大多数只有 1 个字；Word 导出的 PDF 一个片段通常是整行或整句。
+    """
+    if not path.lower().endswith(".pdf"):
+        return "digital"
+    import fitz
+    single = total = 0
+    with fitz.open(path) as doc:
+        n = doc.page_count
+        for pno in range(n // 4, n, max(1, n // (2 * sample_pages))):
+            for b in doc[pno].get_text("dict")["blocks"]:
+                for ln in b.get("lines", []):
+                    for sp in ln["spans"]:
+                        t = re.sub(r"\s+", "", sp["text"])
+                        if re.search(r"[一-鿿]", t):
+                            total += 1
+                            single += len(t) == 1
+            if total >= 2000:
+                break
+    return "ocr" if total and single / total > 0.6 else "digital"
+
+
+def page_lines(page) -> str:
+    """
+    按坐标重建物理行：同一基线的文字片段按 x 拼成一行，片段间距超过 1 个字宽补空格（表格列、英文词）；
+    行首比本页左边距多出 1.5 个字宽记为首行缩进（前缀两个全角空格）。
+    知网 PDF 的 get_text("text") 每行后面带空行、逗号句号常是独立片段、封面字段一字一片段，直接用会一行一段。
+    """
+    # (基线 y, x0, x1, 文本)。知网 OCR 文字层一字一片段，片段字号取自字形框（逗号只有 1~2pt），
+    # 且整行带倾斜，所以按基线而不是框中心分行，容差用全页字号中位数
+    spans: list[tuple[float, float, float, str]] = []
+    sizes: list[float] = []
+    for b in page.get_text("dict")["blocks"]:
+        if b.get("type") != 0:
+            continue
+        for ln in b["lines"]:
+            for s in ln["spans"]:
+                t = PRIVATE_USE.sub("", s["text"])
+                if t.strip():
+                    spans.append((s["origin"][1], s["bbox"][0], s["bbox"][2], t))
+                    if s["size"] >= 4:
+                        sizes.append(s["size"])
+    if not spans:
+        return ""
+    size = statistics.median(sizes) if sizes else 10.0
+    spans.sort(key=lambda x: (x[0], x[1]))
+    rows: list[list] = []
+    for sp in spans:
+        # 与上一个片段的基线差判断换行（单链聚类）：倾斜行内基线连续漂移，行间则有明显跳变
+        if rows and sp[0] - rows[-1][-1][0] < 0.5 * size:
+            rows[-1].append(sp)
+        else:
+            rows.append([sp])
+    starts = sorted(min(s[1] for s in r) for r in rows)
+    left = starts[len(starts) // 10]   # 取低分位做左边距，挡住个别探出左边的片段
+    out: list[str] = []
+    for r in rows:
+        r.sort(key=lambda s: s[1])
+        text = r[0][3]
+        for prev, cur in zip(r, r[1:]):
+            gap = cur[1] - prev[2]
+            # 英文词间距远小于一个汉字宽，西文之间用更小的阈值，否则「the nation」会粘成「thenation」
+            latin = prev[3][-1:].isascii() and cur[3][:1].isascii() and (prev[3][-1:] + cur[3][:1]).strip().isalnum()
+            text += (" " if gap > (0.2 * size if latin else size) else "") + cur[3]
+        indent = r[0][1] - left > 1.5 * size
+        out.append(("　　" if indent else "") + text.strip().translate(FULLWIDTH_ALNUM))
+    return "\n".join(out)
 
 
 def file_md5(path: str) -> str:
@@ -181,7 +282,7 @@ def file_md5(path: str) -> str:
 
 def strip_running_lines(pages: list[str]) -> tuple[list[str], int]:
     """
-    删页眉页脚：每页首尾各 2 个非空行里 ≤40 字的短行，去掉数字和空白后记作键；某键在 ≥3 页出现、且前 1~2 页
+    删页眉页脚：每页首尾各 2 个非空行里 ≤60 字的短行（页眉常带论文全称），去掉数字和空白后记作键；某键在 ≥3 页出现、且前 1~2 页
     的边缘也有它（兼容奇偶页不同页眉），才算页眉页脚删除。章首页前面是上一章，章标题因此保留。
     目录页不参与统计，否则目录里的「第1章 绪论」会让正文章标题被当成页眉删掉。校名页眉行在任何位置都删。
     返回 (新页列表, 删除行数)。
@@ -196,7 +297,7 @@ def strip_running_lines(pages: list[str]) -> tuple[list[str], int]:
         is_toc = any(TOC_TITLE.match(ln) for ln in lines) or sum(1 for ln in lines if TOC_LINE.search(ln)) >= 3
         idx = [i for i, ln in enumerate(lines) if ln.strip()]
         edge = {} if is_toc else {
-            i: key(lines[i]) for i in idx[:2] + idx[-2:] if len(lines[i].strip()) <= 40 and key(lines[i])}
+            i: key(lines[i]) for i in idx[:2] + idx[-2:] if 0 < len(key(lines[i])) <= 60}
         edges.append(edge)
         counter.update(set(edge.values()))
     running = {k for k, c in counter.items() if c >= 3}
@@ -209,7 +310,7 @@ def strip_running_lines(pages: list[str]) -> tuple[list[str], int]:
         kept: list[str] = []
         for i, ln in enumerate(pg.splitlines()):
             s = ln.strip()
-            if s and SCHOOL_HEADER.match(s):
+            if s and SCHOOL_HEADER.match(re.sub(r"\s+", " ", s)):
                 removed += 1
                 continue
             k = edges[p].get(i)
@@ -224,6 +325,68 @@ def strip_running_lines(pages: list[str]) -> tuple[list[str], int]:
 # ---------------------------------------------------------------------------
 # 行 → 段落（PDF 抽出的是物理行，先按版式线索回流成逻辑段）
 # ---------------------------------------------------------------------------
+
+def strip_footnotes(pages: list[str]) -> tuple[list[str], int]:
+    """
+    删页下脚注：页面后半部分里第一个脚注起始行（且该行或下一行带文献特征）到页尾整块删掉。
+    不删的话脚注会被回流拼进正文，跨页段落也会被它从中间切断。返回 (新页列表, 删除行数)。
+    """
+    out: list[str] = []
+    removed = 0
+    for pg in pages:
+        lines = pg.splitlines()
+        idx = [i for i, ln in enumerate(lines) if ln.strip()]
+        cut = None
+        for k, i in enumerate(idx[len(idx) // 2:], len(idx) // 2):
+            nxt = lines[idx[k + 1]] if k + 1 < len(idx) else ""
+            # 注号位置偏高，按坐标重建时常单独成一行「⑦」，文献在下一行
+            if (FOOTNOTE_START.match(lines[i]) or LONE_MARK.match(lines[i])) and REF_CUE.search(lines[i] + nxt):
+                cut = i
+                break
+        # 正文里单独成行的上标注号直接丢掉
+        if cut is None:
+            out.append("\n".join(ln for ln in lines if not LONE_MARK.match(ln)))
+            continue
+        head = [ln for ln in lines[:cut] if not LONE_MARK.match(ln)]
+        lines, cut = head + lines[cut:], len(head)
+        removed += sum(1 for ln in lines[cut:] if ln.strip() and not PAGE_NO.match(ln))
+        out.append("\n".join(lines[:cut] + [ln for ln in lines[cut:] if PAGE_NO.match(ln)]))
+    return out, removed
+
+
+def edge_top(pages: list[str], k: int = 3) -> list[list]:
+    """各页首尾短行里出现页数最多的 k 个（诊断页眉为什么没删）：[[行, 页数], …]。"""
+    c: Counter = Counter()
+    for pg in pages:
+        ls = [ln.strip() for ln in pg.splitlines() if ln.strip()]
+        c.update({x for x in ls[:2] + ls[-2:] if len(x) <= 40 and not PAGE_NO.match(x)})
+    return [[x, n] for x, n in c.most_common(k)]
+
+
+def is_table_row(s: str) -> bool:
+    if len(s) >= 100 or re.search(r"[。！？]", s) or REF_ITEM.match(s) or REF_TYPE.search(s) or CAPTION.search(s):
+        return False
+    if re.fullmatch(r"[\d.,%‰\s+\-－—–/:：()（）]+", s):
+        return True   # 纯数值单元格「1401.87」「50.00%」
+    if len(TABLE_NUM.findall(s)) >= 2 and re.search(r"\d%?\s*$", s):
+        return True   # 以数值收尾的表格行「6 手机天猫 5825.2」；标题不会以数值结尾
+    return len(TABLE_NUM.findall(re.sub(r"^\s*\d+(\.\d+)*", "", s))) >= 2
+
+
+def trim_partial(text: str, cont: bool) -> str:
+    """段落补齐句子边界：cont=上一段没写完时去掉开头半句；段尾截到最后一个句末标点。"""
+    if cont:
+        m = re.search(r"[。！？]", text)
+        if m and m.end() < len(text):
+            text = text[m.end():]
+    text = text.lstrip("，。、；：）》」”,.;:)!?！？ 　")
+    if not SENT_END_RE.search(text.rstrip()):
+        k = max(text.rfind(c) for c in "。！？")
+        if k > 0:
+            # 连同紧跟的右引号 / 右括号一起保留：「……好。”」
+            text = text[:k + 1] + re.match(r"[”」』）)》]*", text[k + 1:]).group(0)
+    return text
+
 
 def is_heading_line(s: str) -> bool:
     """短、带章节编号、不含句读的物理行视为标题，回流时前后都断开，不粘进正文。"""
@@ -249,8 +412,13 @@ def reflow_lines(text: str) -> str:
                 buf = ""
             continue
         indented = ln.startswith(("　", "  ", "\t"))
-        is_title = (SECTION_TITLE.match(s) is not None and len(s) < 40) or is_heading_line(s)
-        if buf and (indented or is_title):
+        # 后置标题（参考文献 / 在学期间成果…）也要独立成段，否则粘在正文末尾，正文终点判不出来；
+        # 限短行且无句读，避免正文里折行出来的「…期间发表的…」被当成标题
+        back_title = (len(s) < 40 and BACK_MATTER.match(s) is not None and not HEADING_PUNCT.search(s)
+                      and (len(s) <= 12 or len(s) < 0.6 * median))
+        is_title = ((SECTION_TITLE.match(s) is not None and len(s) < 40) or is_heading_line(s) or back_title
+                    or TOC_TITLE.match(s) is not None)
+        if buf and (indented or is_title or REF_LINE_START.match(s)):
             out.append(buf)
             buf = ""
         buf = (buf + s) if buf else s
@@ -300,7 +468,9 @@ def body_window(pieces: list[str]) -> tuple[int, int]:
     start = 0
     for i, p in enumerate(pieces):
         if (ABSTRACT_START.match(p) or (len(p) < 40 and CHAPTER_ONE.match(p))) and \
-                (is_long_body(p) or any(is_long_body(q) for q in pieces[i + 1:i + 4])):
+                (is_long_body(p) or any(is_long_body(q) for q in pieces[i + 1:i + 4])
+                 # 老排版正文常被拆成短行，单段都不够长，合起来够长且有句读也算
+                 or is_long_body("".join(pieces[i + 1:i + 7]))):
             start = i
             break
     # 目录区里的后置条目不能当终点，只靠位置比例挡不住短论文 / 长目录
@@ -326,7 +496,12 @@ def classify(text: str, state: dict) -> tuple[str | None, str]:
         return "toc", state["section"]
     if FRONT_MATTER.search(text):
         return "front_matter", state["section"]
-    if len(text) < 30 and (SECTION_TITLE.match(text) or HEADING_LIKE.match(text)):
+    if is_table_row(text):
+        # 表格数据行常以序号开头，会被当成编号标题并改掉当前章节
+        return "table", state["section"]
+    # 标题不带句读：「第三章为对策部分，结合……。」是介绍论文结构的正文
+    if len(text) < 30 and not HEADING_PUNCT.search(text) and \
+            (SECTION_TITLE.match(text) or HEADING_LIKE.match(text) or is_heading_line(text)):
         state["section"] = normalize_section(text)
         return "sectionTitle", state["section"]
     if CAPTION.search(text):
@@ -353,6 +528,9 @@ def segment_paragraphs(text: str) -> list[dict]:
     toc_until = -1
     for idx, p in enumerate(pieces):
         if idx < start or idx >= end:
+            if pending:
+                out.append({"text": pending, "excluded": False, "reason": None, "section": state["section"]})
+                pending = ""
             out.append({"text": p, "excluded": True, "section": state["section"],
                         "reason": "front_matter" if idx < start else "back_matter"})
             continue
@@ -484,7 +662,15 @@ def extract_names(text: str) -> list[str]:
     """从封面 / 文末声明的「作者：」「指导教师：」等字段抽姓名；去掉职称和粘连的后续字段名。"""
     names: set[str] = set()
     for m in NAME_FIELD.finditer(text):
-        name = NAME_CUT.sub("", re.sub(r"\s+", "", m.group(2)))
+        # 「褚 健」「袁 仑」是字间空格，全部单字时拼起来；否则空格是字段分隔，只取第一截
+        segs = re.split(r"[ \t　]+", m.group(2).strip())
+        if all(len(s) == 1 for s in segs):
+            raw = "".join(segs)
+        elif len(segs[0]) == 1:
+            raw = segs[0] + segs[1]
+        else:
+            raw = segs[0]
+        name = NAME_CUT.sub("", raw)
         if 2 <= len(name) <= 4 and name not in NAME_STOP:
             names.add(name)
     return sorted(names)
@@ -539,9 +725,15 @@ def ingest_file(path: str, meta_row: dict, args: argparse.Namespace, seen: set[s
             "excluded": Counter(), "short": 0, "dup": 0, "by_section": Counter(), "running_lines": 0,
             "names_source": "", "skip": None}
 
+    stat["text_layer"] = text_layer_kind(path)
+    if args.reject_ocr_layer and stat["text_layer"] == "ocr":
+        stat["skip"] = "ocr_layer"
+        return [], stat
     pages = extract_pages(path)
     if len(pages) > 1:
+        stat["edge_top"] = edge_top(pages)
         pages, stat["running_lines"] = strip_running_lines(pages)
+        pages, stat["footnote_lines"] = strip_footnotes(pages)
     is_pdf = path.lower().endswith(".pdf")
     raw = ("\n" if is_pdf else "\n\n").join(pages)
     if is_pdf:
@@ -551,7 +743,8 @@ def ingest_file(path: str, meta_row: dict, args: argparse.Namespace, seen: set[s
         raw = (chr(10) * 2).join(raw.splitlines())
 
     manual = [x for x in re.split(r"[,，;；/ ]+", meta_row.get("names") or "") if x]
-    auto = extract_names(raw[:6000] + "\n" + raw[-6000:])
+    # 在回流前的原始行上抽：回流会把封面各行粘成一串，「…研究作 者 曾晓冬」里的角色词前就没有空格了
+    auto = extract_names("\n".join(pages[:4] + pages[-4:]) if len(pages) > 1 else raw[:6000] + "\n" + raw[-6000:])
     names = sorted(set(manual) | set(auto))
     stat["names_source"] = "+".join(k for k, v in (("manifest", manual), ("auto", auto)) if v)
     if not names and not args.allow_missing_names:
@@ -565,11 +758,19 @@ def ingest_file(path: str, meta_row: dict, args: argparse.Namespace, seen: set[s
     cursor = 0
     samples: list[TextSample] = []
     noisy = 0
+    prev_open = False   # 上一正文段没以句末标点收尾（本段开头是它的后半句）
+    prev_excluded = False
     for i, m in enumerate(segs):
+        after_excluded, prev_excluded = prev_excluded, bool(m["excluded"])
         if m["excluded"]:
             stat["excluded"][m["reason"]] += 1
+            if m["reason"] not in ("caption", "table", "reference"):
+                # 夹在跨页段落中间的只会是图表题 / 表格 / 残留文献；遇到标题等说明是新段
+                prev_open = False
             continue
         stat["body"] += 1
+        cont = prev_open
+        prev_open = not SENT_END_RE.search(m["text"].rstrip())
         loc = locate_pages(m["text"], hay, starts, cursor)
         if loc is None:
             # 在原文文字层里找不到，说明切段时拼错了（跨块拼接 / 字符被改动），宁可不要
@@ -585,29 +786,45 @@ def ingest_file(path: str, meta_row: dict, args: argparse.Namespace, seen: set[s
         if zh_ratio(text) < args.min_zh_ratio:
             stat["excluded"]["non_chinese"] += 1
             continue
+        text = EMPHASIS_DOTS.sub("", CITE_MARK.sub("", CIRCLED.sub("", text)))
+        untrimmed = re.sub(r"。{2,}", "。", text)[:MAX_CHARS]   # 引导线 / 着重号 OCR 成的「。。。。」
+        text = trim_partial(untrimmed, cont)
+        if not SENT_END_RE.search(text.rstrip()):
+            # 全段没有句末标点、截不出完整句子（引出列表 / 公式的「……在于：」），不收
+            stat["excluded"]["incomplete"] += 1
+            continue
         if len(text) < MIN_CHARS:
             stat["short"] += 1
             continue
-        if len(text) > MAX_CHARS:
-            text = text[:MAX_CHARS]
         h = content_hash(text)
         if h in seen:
             stat["dup"] += 1
             continue
         seen.add(h)
+        # 风险标记：切段最容易出错的位置，抽查优先看（不进训练）
+        risk = [k for k, v in (("after_excluded", after_excluded), ("cont", cont),
+                               ("trimmed", text != untrimmed.strip())) if v]
         samples.append(TextSample(
             text=text, label=0, scenario=scenario, source="human", augment="none", origin="thesis",
             doc_id=doc_id, split="" if args.as_train else "eval_real_thesis",
             meta={"file": fname, "md5": md5, "page_start": page_start, "page_end": page_end,
                   "section": m["section"], "para_idx": i, "year": parse_year(year),
-                  "school": (meta_row.get("school") or "").strip() or None},
+                  "school": (meta_row.get("school") or "").strip() or None, "risk": risk},
         ))
         stat["by_section"][m["section"]] += 1
+    if samples:
+        samples[0].meta["risk"].append("doc_first")
+        samples[-1].meta["risk"].append("doc_last")
+    # 质量分：正文段里最终可用的比例（未计分层抽样）。多收时按它取优，见 --top-docs
+    stat["quality"] = round(len(samples) / stat["body"], 3) if stat["body"] else 0.0
     n_para = stat["paragraphs"]
     stat["exclude_ratio"] = round(sum(stat["excluded"].values()) / n_para, 3) if n_para else 1.0
     stat["back_matter_ratio"] = round(stat["excluded"]["back_matter"] / n_para, 3) if n_para else 0.0
     # 正文终点判早时，后半篇正文整段被当成后置部分排除，不会污染数据但会丢正文，交给批次关口拦
-    stat["suspect_early_end"] = stat["back_matter_ratio"] >= args.warn_back_matter_ratio
+    # 终点是「附录」的不算：长附录（论著列目、译文原文）本来就该排除，判早的情况都是目录残留或零散标题触发
+    first_back = next((m["text"] for m in segs if m.get("reason") == "back_matter"), "")
+    stat["suspect_early_end"] = (stat["back_matter_ratio"] >= args.warn_back_matter_ratio
+                                 and not re.match(r"\s*(附\s*录|appendix)", first_back, re.I))
     if stat["body"] and noisy / stat["body"] >= args.max_doc_noise_ratio:
         # 噪声段占比过高说明整篇是扫描 / OCR 文本层，剩下的段也带伪影，整篇不收
         stat["skip"] = "ocr_noisy"
@@ -615,6 +832,9 @@ def ingest_file(path: str, meta_row: dict, args: argparse.Namespace, seen: set[s
     if stat["exclude_ratio"] >= args.max_doc_exclude_ratio:
         # 几乎全被排除：扫描件、解析失败或正文区间判错，剩下的零星段不可信
         stat["skip"] = "over_excluded"
+        return [], stat
+    if stat["quality"] < args.min_quality:
+        stat["skip"] = "low_quality"
         return [], stat
     stat["kept"] = len(samples)
     return samples, stat
@@ -632,6 +852,15 @@ def _selftest() -> None:
     assert zh_ratio("采用 ResNet-50 作为骨干网络，学习率设为 0.001，训练 100 轮后在验证集上取得最优结果。") > 0.5
     assert extract_names("作 者：张 三\n指导教师：李四 教授\n学科专业：交通工程") == ["张三", "李四"]
     assert extract_names("作者指出该方法有效。导师认为可行。") == [], "裸「作者」无冒号不应抽名"
+    assert extract_names("本文作者 认为该方法可行") == []
+    for cover, want in (("研究生：曾晓冬 指导老师：闵丽教授", ["曾晓冬", "闵丽"]),
+                        ("作 者 曾晓冬 完成日期 2021 年12 月", ["曾晓冬"]),
+                        ("论文作者 胡楠 指导教师 李玉峰教授", ["李玉峰", "胡楠"]),
+                        ("导师 褚 健教授", ["褚健"]), ("　　姓 名 袁 仑\n　　指导教师 张冲 教授", ["张冲", "袁仑"]),
+                        ("作 者 姓 名 贾亚晶", ["贾亚晶"])):
+        assert extract_names(cover) == want, (cover, extract_names(cover))
+    assert classify("本人授权海南大学可以将本学位论文的全部或部分内容编入有关数据库进行检索。", {"section": "正文"})[0] \
+        == "front_matter"
     assert classify("[262]谢雨萍. 城市路网建模[J]. 系统工程, 2018.", {"section": "正文"})[0] == "reference"
     assert ocr_noise("研 宄 结 果 表 明 该 方 法 在 5 0 个 路 网 上 有 效") > 1.0
     assert ocr_noise("研究结果表明该方法在 50 个路网上有效，平均误差降低 12.5%。") == 0
@@ -663,6 +892,57 @@ def _selftest() -> None:
     body_n = sum(1 for s in segs if not s["excluded"])
     assert toc_n == 6 and body_n >= 20, (toc_n, body_n, Counter(s.get("reason") for s in segs))
     assert not any("感谢" in s["text"] for s in segs if not s["excluded"]), "目录区终点判错导致致谢漏进正文"
+
+    # 页下脚注：剥掉页底文献脚注；页面上半部分的「①」列举不动；剥完后跨页段落能接上
+    fn_pages = ["\n".join(["马克思主义劳动观是理解新时代劳动观的理论基础，本文认为劳动不仅创造物质财富①，",
+                           "①本章所述列举项目在上半页，不是脚注。", w, w, w, w,
+                           "而且塑造人的社会关系与精神世界，这一点在新时代具有",
+                           "①马克思恩格斯文集：第1卷[M].北京：人民出版社，2009：123.",
+                           "1 董秀芳.词汇化：汉语双音词的衍生和发展[M].北京：商务印书馆，2011.", "12"]),
+                "\n".join(["更加突出的现实意义。", w + "。"])]
+    fn_out, fn_removed = strip_footnotes(fn_pages)
+    assert fn_removed == 2 and "人民出版社" not in fn_out[0] and "商务印书馆" not in fn_out[0], fn_out
+    assert "①本章所述列举项目" in fn_out[0] and fn_out[0].rstrip().endswith("12"), "误删了正文或页码"
+    # 注号单独成行、文献在下一行（坐标重建后的常见形态）；正文里的单独注号行丢掉
+    lone = strip_footnotes(["\n".join([w + "，", "　　①", "这一观点值得商榷。", w, w, w, "　　⑦",
+                                       "范文澜.文心雕龙注[M].北京:人民文学出版社,1968:45.", "　　⑧",
+                                       "周振甫.文心雕龙注释[M].北京:人民文学出版社,1981:35.", "　　64"])])[0][0]
+    assert "人民文学出版社" not in lone and "①" not in lone and "这一观点值得商榷。" in lone, lone
+    assert lone.rstrip().endswith("64"), "页码行被删"
+    joined = reflow_lines("\n".join(fn_out))
+    assert "这一点在新时代具有更加突出的现实意义。" in joined, "去掉脚注后跨页段落没接上"
+
+    # 后置标题、参考文献条目行不粘在正文末尾
+    paras = reflow_lines("\n".join([w + "，", "这是结论部分的最后一句话。" + w, "参考文献", "在学期间研究成果",
+                                    "[11]Yatatoy. Music toys for children[EB/OL]. 2019.", w])).split("\n\n")
+    assert "参考文献" in paras and "在学期间研究成果" in paras, paras
+    assert any(p.startswith("[11]Yatatoy") for p in paras), paras
+    win_s, win_e = body_window(["摘 要", long_para, "1 绪论", long_para, long_para, long_para] + paras)
+    assert win_e == 6 + paras.index("参考文献"), (win_s, win_e)
+
+    # 表格数据行不当标题、不改章节；「（一）」式标题独立判为标题
+    st_ = {"section": "方法"}
+    assert classify("1 应收账款 1234.5 5678.9 12.3%", st_) == ("table", "方法")
+    for cell in ("1401.87", "50.00%", "6 手机天猫 5825.2"):
+        assert classify(cell, st_) == ("table", "方法"), cell
+    assert classify("（一）研究背景", st_)[0] == "sectionTitle" and st_["section"] == "引言"
+    assert classify("2.1 2019年以来的发展", {"section": "正文"})[0] == "sectionTitle"
+    st_ = {"section": "结果"}
+    assert classify("第三章为对策部分，结合前文发现提出建议。", st_) == (None, "结果"), "介绍论文结构的正文被当成标题"
+
+    # 正文被拆成短行：摘要后 3 段都不到 60 字，仍应从摘要起算，而不是错到后面
+    short_lines = ["本文研究组织内部的管理沟通问题，", "结合问卷调查与案例分析，", "提出改进管理沟通的对策建议。",
+                   "研究发现沟通渠道单一是主要障碍。"]
+    assert body_window(["封面", "学位论文", "摘 要"] + short_lines + ["第一章 绪论"] + short_lines * 5)[0] == 2
+
+    # 段落完整性：续接段去掉开头半句，段尾截到句末
+    assert trim_partial("的现实意义。本文由此展开分析。后面还有半句没写完", True) == "本文由此展开分析。"
+    assert trim_partial("，本文由此展开分析。", False) == "本文由此展开分析。"
+    assert EMPHASIS_DOTS.sub("", "问题的关键是明白....“.司马迁原意.....”.。") == "问题的关键是明白“司马迁原意”。"
+    assert EMPHASIS_DOTS.sub("", "采用 U.S. 数据，版本 1.2 。") == "采用 U.S. 数据，版本 1.2 。"
+    assert is_heading_line("7.5完善激励机制，提高人力资源管理效率"), "带逗号的编号标题没认出来"
+    assert is_heading_line("①模拟量的采集") and not is_heading_line("①数据采集；")
+    assert not SENT_END_RE.search("如李光华先生于1994 年的论文《“围”") and SENT_END_RE.search("他说：“好。”")
 
     body = "本研究围绕城市交通流量预测问题展开系统分析，结合历史观测数据与多源外部因素构建预测模型，并在多个真实路网上验证了方法的有效性与稳定性。" * 2
     chapters = [("第1章 绪论", "引言"), ("第2章 研究方法", "方法"), ("第3章 实验分析", "实验"), ("第4章 结论与展望", "结论")]
@@ -741,6 +1021,9 @@ def _selftest() -> None:
     ok = per["a_ok.txt"]
     assert ok["names_source"] == "auto" and ok["running_lines"] >= 12, ok
     assert ok["exclude_ratio"] < 0.5 and not ok["suspect_early_end"], ok
+    assert ok["text_layer"] == "digital" and 0 < ok["quality"] <= 1, ok
+    tags = Counter(t for r in rows for t in r["meta"]["risk"])
+    assert tags["after_excluded"] > 0 and tags["doc_first"] + tags["doc_last"] >= 1, tags
     assert per["english.txt"]["skip"] == "over_excluded" and per["english.txt"]["exclude_ratio"] >= 0.9, per["english.txt"]
     assert st["suspect_early_end"] == ["early.txt"] and per["early.txt"]["skip"] is None, per["early.txt"]
     assert ok["excluded"].get("ocr_noise") == 1 and ok["excluded"].get("non_chinese") == 1, ok["excluded"]
@@ -791,6 +1074,12 @@ def main() -> None:
                    help="排除段占全篇段数比例达到该值时整篇跳过")
     p.add_argument("--warn-back-matter-ratio", type=float, default=0.5,
                    help="back_matter 段占全篇比例达到该值时标 suspect_early_end（正文终点疑似判早）")
+    p.add_argument("--reject-ocr-layer", action="store_true",
+                   help="扫描件 OCR 文字层（逐字定位）的 PDF 整篇不收，只要原生电子版")
+    p.add_argument("--min-quality", type=float, default=0.0,
+                   help="质量分（正文段最终可用比例）低于该值整篇跳过")
+    p.add_argument("--top-docs", type=int, default=0,
+                   help="多收时只保留质量分最高的 N 篇，其余记 quality_rank；0 不限")
     p.add_argument("--selftest", action="store_true", help="离线自测，不读真实论文")
     args = p.parse_args()
     if args.selftest:
@@ -811,6 +1100,7 @@ def main() -> None:
     seen_md5: dict[str, str] = {}
     all_samples: list[TextSample] = []
     stats: list[dict] = []
+    per_doc: list[tuple[dict, list[TextSample]]] = []
     skipped_year = 0
     skipped_no_year = 0
     skipped_dup_file = 0
@@ -840,29 +1130,41 @@ def main() -> None:
             continue
         if st["skip"]:
             skipped_by[st["skip"]] += 1
-            log.warning("跳过 %s：%s", rel, {"no_names": "清单和封面都没有可打码的姓名",
-                                             "ocr_noisy": "OCR 噪声段占比过高",
-                                             "over_excluded": "排除段占比过高"}[st["skip"]])
+            log.warning("跳过 %s：%s", rel, SKIP_REASONS[st["skip"]])
         if args.max_paras_per_doc and len(samples) > args.max_paras_per_doc:
             samples = sample_by_section(samples, args.max_paras_per_doc, args.seed)
             st["kept"] = len(samples)
             st["by_section"] = Counter(s.meta.get("section") for s in samples)
-        all_samples.extend(samples)
         st["excluded"] = dict(st["excluded"])
         st["by_section"] = dict(st["by_section"])
         stats.append(st)
-        log.info("%-40s 段 %4d · 正文 %4d · 入集 %4d · 排除 %s", st["file"][:40], st["paragraphs"], st["body"], st["kept"], st["excluded"])
+        per_doc.append((st, samples))
+        log.info("%-40s 段 %4d · 正文 %4d · 入集 %4d · 质量 %.2f · %s · 排除 %s", st["file"][:40], st["paragraphs"],
+                 st["body"], st["kept"], st.get("quality", 0), st.get("text_layer", "-"), st["excluded"])
 
-    if not all_samples:
-        raise SystemExit("一条样本都没产出，检查解析与排除规则")
+    if args.top_docs:
+        # 多收少用：按质量分取前 N 篇，其余整篇不进
+        ranked = sorted((x for x in per_doc if not x[0]["skip"]), key=lambda x: -x[0]["quality"])
+        for st, _ in ranked[args.top_docs:]:
+            st["skip"] = "quality_rank"
+            skipped_by["quality_rank"] += 1
+    for st, samples in per_doc:
+        if not st["skip"]:
+            all_samples.extend(samples)
+        else:
+            st["kept"] = 0
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     n = write_jsonl(args.out, all_samples)
     summary = {
         "files": len(stats) - sum(skipped_by.values()), "skipped_year": skipped_year,
         "skipped_no_year": skipped_no_year, "skipped_dup_file": skipped_dup_file,
         "skipped_no_names": skipped_by["no_names"], "skipped_ocr_noisy": skipped_by["ocr_noisy"],
-        "skipped_over_excluded": skipped_by["over_excluded"], "samples": n, "as_train": args.as_train,
-        "suspect_early_end": [s["file"] for s in stats if s.get("suspect_early_end")],
+        "skipped_over_excluded": skipped_by["over_excluded"], "skipped_ocr_layer": skipped_by["ocr_layer"],
+        "skipped_low_quality": skipped_by["low_quality"], "skipped_quality_rank": skipped_by["quality_rank"],
+        "text_layer": dict(Counter(s.get("text_layer") for s in stats)),
+        "quality_median": statistics.median([s["quality"] for s in stats if not s["skip"]] or [0]),
+        "samples": n, "as_train": args.as_train,
+        "suspect_early_end": [s["file"] for s in stats if s.get("suspect_early_end") and not s["skip"]],
         "by_section": dict(sum((Counter(s["by_section"]) for s in stats), Counter())),
         "by_scenario": dict(Counter(s.scenario for s in all_samples)),
         "docs_without_manifest_year": sum(1 for s in stats if not s["year"]),
@@ -870,6 +1172,9 @@ def main() -> None:
     }
     with open(os.path.splitext(args.out)[0] + ".stats.json", "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
+    if not n:
+        # 统计照样写出，方便查是哪条规则把整批拦光的
+        raise SystemExit("一条样本都没产出，检查解析与排除规则（统计见 .stats.json）")
     log.info("写入 %s：%d 篇 → %d 段；分章节 %s", args.out, summary["files"], n, summary["by_section"])
     if summary["docs_without_manifest_year"]:
         log.warning("%d 篇没有年份信息，无法确认是否 ChatGPT 之前；请补 manifest 的 year 列", summary["docs_without_manifest_year"])
