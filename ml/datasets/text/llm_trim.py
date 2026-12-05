@@ -30,6 +30,7 @@ import re
 from collections import Counter
 
 from ml.datasets.text.ingest_thesis import SENT_END_RE
+from ml.datasets.text.llm_pool import CircuitOpen, bounded_map
 from ml.datasets.text.schema import MIN_CHARS, content_hash
 from ml.datasets.text.validate_dataset import TRAIN_SPLITS
 
@@ -95,14 +96,14 @@ def apply_deletions(text: str, fragments: list[str], max_ratio: float) -> tuple[
     return out, ""
 
 
-def trim_row(row: dict, engine, max_ratio: float) -> tuple[dict | None, dict | None]:
-    """处理一行，返回 (保留行, 复核行)，二者恰有一个非 None。"""
+def trim_row(row: dict, reply: str, model: str, max_ratio: float) -> tuple[dict | None, dict | None]:
+    """按模型回复处理一行，返回 (保留行, 复核行)，二者恰有一个非 None。"""
     text = row["text"]
     meta = row.setdefault("meta", {})
-    rec = {"model": getattr(engine, "model", "stub"), "src_hash": content_hash(text)}
+    rec = {"model": model, "src_hash": content_hash(text)}
     try:
-        d = parse_reply(engine.generate(PROMPT.format(text=text)))
-    except Exception as e:   # 接口报错 / 回复不合格：原样保留，记复核
+        d = parse_reply(reply)
+    except Exception as e:   # 回复不合格：原样保留，记 invalid
         meta["llm_trim"] = {**rec, "verdict": "invalid", "reason": str(e)[:200]}
         return row, None
     rec.update(verdict=d["verdict"], reason=str(d.get("reason", ""))[:200])
@@ -121,8 +122,18 @@ def trim_row(row: dict, engine, max_ratio: float) -> tuple[dict | None, dict | N
     return row, None
 
 
-def run(inp: str, out: str, engine, max_ratio: float, resume: bool) -> Counter:
-    """逐行处理 inp → out / rejects，resume 时跳过已处理过的段。"""
+def run(inp: str, out: str, engine, max_ratio: float, resume: bool, workers: int = 8) -> Counter:
+    """
+    并发处理 inp → out / rejects：工作线程只调接口（llm_pool.bounded_map），解析、校验、写文件都在主线程。
+    接口报错的段不写出，--resume 时会重试；接口持续失败会熔断。
+    @param inp 输入 JSONL
+    @param out 输出 JSONL，复核清单写在同名 .rejects.jsonl
+    @param engine 有 generate(prompt) 的客户端
+    @param max_ratio 单段删除占比上限
+    @param resume 是否追加并跳过已处理段
+    @param workers 并发数
+    @return 各结论计数
+    """
     rejects = os.path.splitext(out)[0] + ".rejects.jsonl"
     done: set[str] = set()
     if resume:
@@ -133,23 +144,35 @@ def run(inp: str, out: str, engine, max_ratio: float, resume: bool) -> Counter:
                     h = (r.get("meta") or {}).get("llm_trim", {}).get("src_hash")
                     done.add(h or content_hash(r["text"]))
     mode = "a" if resume else "w"
+    model = getattr(engine, "model", "stub")
     cnt: Counter = Counter()
     with open(out, mode, encoding="utf-8") as fo, open(rejects, mode, encoding="utf-8") as fr:
-        for line in open(inp, encoding="utf-8"):
-            row = json.loads(line)
-            if content_hash(row["text"]) in done:
-                cnt["resumed"] += 1
-                continue
-            if row.get("split", "") not in TRAIN_SPLITS:
-                fo.write(json.dumps(row, ensure_ascii=False) + "\n")
-                cnt["eval_passthrough"] += 1
-                continue
-            kept, rej = trim_row(row, engine, max_ratio)
-            target = kept or rej
-            (fo if kept else fr).write(json.dumps(target, ensure_ascii=False) + "\n")
-            cnt[target["meta"]["llm_trim"]["verdict"]] += 1
-            fo.flush()
-            fr.flush()
+
+        def todo():
+            # 由 bounded_map 在主线程惰性消费：已处理的跳过，评测集原样写出，只有训练段送去调接口
+            for line in open(inp, encoding="utf-8"):
+                row = json.loads(line)
+                if content_hash(row["text"]) in done:
+                    cnt["resumed"] += 1
+                elif row.get("split", "") not in TRAIN_SPLITS:
+                    fo.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    cnt["eval_passthrough"] += 1
+                else:
+                    yield row
+
+        try:
+            for row, reply, exc in bounded_map(lambda r: engine.generate(PROMPT.format(text=r["text"])), todo(), workers):
+                if exc is not None:
+                    cnt["api_error"] += 1
+                    log.warning("调用失败（--resume 重试）：%s", exc)
+                    continue
+                kept, rej = trim_row(row, reply, model, max_ratio)
+                target = kept or rej
+                (fo if kept else fr).write(json.dumps(target, ensure_ascii=False) + "\n")
+                cnt[target["meta"]["llm_trim"]["verdict"]] += 1
+        except CircuitOpen as e:
+            log.error("%s", e)
+            cnt["circuit_open"] = 1
     return cnt
 
 
@@ -160,11 +183,16 @@ class ScriptedEngine:
 
     def __init__(self, replies: dict[str, str]):
         self.replies = replies
+        self.down = True   # 回复为 RAISE 的段模拟接口故障，down=False 后恢复
 
     def generate(self, prompt: str) -> str:
         para = prompt.rsplit("段落：\n", 1)[1]
         for k, v in self.replies.items():
             if para.startswith(k):
+                if v == "RAISE":
+                    if self.down:
+                        raise ConnectionError("模拟接口故障")
+                    break
                 return v
         return '{"verdict": "keep", "delete": [], "reason": ""}'
 
@@ -188,16 +216,23 @@ def _selftest() -> None:
         "G": ("G" + body + body, "抱歉，我无法处理", "invalid", "JSON"),
         "H": ("H" + body + body, {"verdict": "keep", "delete": []}, "keep", ""),
     }
+    n_bulk = 200   # 批量 keep 段，跑出真实并发
     replies = {k: v[1] if isinstance(v[1], str) else json.dumps(v[1], ensure_ascii=False) for k, v in cases.items()}
     with tempfile.TemporaryDirectory() as d:
         inp, out = os.path.join(d, "in.jsonl"), os.path.join(d, "out.jsonl")
         rows = [{"text": v[0], "label": 0, "split": "", "meta": {}} for v in cases.values()]
         rows.append({"text": "Z" + body + header, "label": 0, "split": "eval_real_thesis", "meta": {}})
+        rows.append({"text": "J" + body + body, "label": 0, "split": "", "meta": {}})   # 首次调用接口故障
+        replies["J"] = "RAISE"
+        rows += [{"text": f"K{i}" + body + body, "label": 0, "split": "", "meta": {}} for i in range(n_bulk)]
         with open(inp, "w", encoding="utf-8") as f:
             f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
         engine = ScriptedEngine(replies)
-        cnt = run(inp, out, engine, 0.4, resume=False)
-        kept = {r["text"][0]: r for r in map(json.loads, open(out, encoding="utf-8"))}
+        cnt = run(inp, out, engine, 0.4, resume=False, workers=8)
+        assert cnt["api_error"] == 1 and cnt["keep"] == n_bulk + 1, cnt
+        lines = [json.loads(x) for x in open(out, encoding="utf-8")]
+        assert len({x["text"] for x in lines}) == len(lines), "并发写出了重复行"
+        kept = {r["text"][0]: r for r in lines}
         rej = {r["text"][0]: r for r in map(json.loads, open(os.path.splitext(out)[0] + ".rejects.jsonl", encoding="utf-8"))}
         for k, (text, _, verdict, reason) in cases.items():
             r = kept.get(k) or rej.get(k)
@@ -205,10 +240,12 @@ def _selftest() -> None:
             assert rec["verdict"] == verdict and reason in rec.get("reason", ""), (k, rec)
             assert is_subsequence(r["text"], text), k
         assert kept["A"]["text"] == "A" + body + body and kept["A"]["meta"]["llm_trim"]["deleted"] == [header]
-        assert set(rej) == {"B", "C", "D", "E", "F"} and kept["G"]["text"] == cases["G"][0]
-        assert kept["Z"] == rows[-1]   # 评测集原样透传
-        assert run(inp, out, engine, 0.4, resume=True)["resumed"] == len(rows)
-    print(f"llm_trim selftest ok：{dict(cnt)}；改写 / 片段不唯一 / 删过头 / 删出半句均被拒，评测集原样透传，断点续跑生效")
+        assert set(rej) == {"B", "C", "D", "E", "F"} and kept["G"]["text"] == cases["G"][0] and "J" not in kept
+        assert kept["Z"] == rows[len(cases)]   # 评测集原样透传
+        engine.down = False   # 接口恢复后续跑：只重试故障那段
+        cnt2 = run(inp, out, engine, 0.4, resume=True)
+        assert cnt2["resumed"] == len(rows) - 1 and cnt2["keep"] == 1, cnt2
+    print(f"llm_trim selftest ok：{dict(cnt)}；改写 / 片段不唯一 / 删过头 / 删出半句均被拒，评测集原样透传，接口故障段续跑重试，8 线程 {n_bulk} 段无重复")
 
 
 def main() -> None:
@@ -218,6 +255,7 @@ def main() -> None:
     p.add_argument("--model", help="覆盖 PARAPHRASE_MODEL")
     p.add_argument("--max-delete-ratio", type=float, default=0.4, help="单段删除字数占比上限，超过视为不可信")
     p.add_argument("--resume", action="store_true", help="追加写，跳过 out / rejects 里已处理的段")
+    p.add_argument("--workers", type=int, default=8, help="并发请求数；按 API 限流调")
     p.add_argument("--selftest", action="store_true")
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -228,7 +266,7 @@ def main() -> None:
         p.error("需要 --in 与 --out")
     from ml.datasets.text.generate_thesis_domain import GenEngine
     engine = GenEngine(model=args.model, temperature=0.0)
-    cnt = run(args.inp, args.out, engine, args.max_delete_ratio, args.resume)
+    cnt = run(args.inp, args.out, engine, args.max_delete_ratio, args.resume, args.workers)
     print("完成：", dict(cnt), f"；复核清单 {os.path.splitext(args.out)[0]}.rejects.jsonl")
 
 

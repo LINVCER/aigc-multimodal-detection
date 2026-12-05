@@ -171,7 +171,9 @@ python -m ml.datasets.text.validate_dataset \
 
 ```bash
 # 冻结：一批论文人工抽查确认无误后执行；期望文件含原文片段，放 raw/ 下不进 git
-python -m ml.datasets.text.thesis_regression freeze --in ml/datasets/text/raw/thesis_regression   --manifest ml/datasets/text/raw/thesis_regression/manifest.csv   --expect ml/datasets/text/raw/thesis_regression/expect.json
+python -m ml.datasets.text.thesis_regression freeze --in ml/datasets/text/raw/thesis_regression \
+  --manifest ml/datasets/text/raw/thesis_regression/manifest.csv \
+  --expect ml/datasets/text/raw/thesis_regression/expect.json
 
 # 检查：改完规则后跑，不通过退出码 1
 python -m ml.datasets.text.thesis_regression check --in ... --manifest ... --expect ...
@@ -184,7 +186,9 @@ python -m ml.datasets.text.thesis_regression check --in ... --manifest ... --exp
 规则漏掉的少量残渣（粘进正文的页眉、表格行、脚注、半句）可交给大模型标出、由程序删除：
 
 ```bash
-PARAPHRASE_BASE_URL=... PARAPHRASE_API_KEY=... PARAPHRASE_MODEL=... python -m ml.datasets.text.llm_trim --in ml/datasets/text/raw/custom/thesis_human.jsonl   --out ml/datasets/text/raw/custom/thesis_human.trim.jsonl --resume
+PARAPHRASE_BASE_URL=... PARAPHRASE_API_KEY=... PARAPHRASE_MODEL=... \
+python -m ml.datasets.text.llm_trim --in ml/datasets/text/raw/custom/thesis_human.jsonl \
+  --out ml/datasets/text/raw/custom/thesis_human.trim.jsonl --resume --workers 8
 ```
 
 - 大模型只返回「要删的原文片段」或「整段丢弃」，不改写任何字。label 0 是作者原文，改写后就成了润色文本，标签会错。
