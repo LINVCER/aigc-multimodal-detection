@@ -13,6 +13,14 @@
 
 派生样本继承原文 doc_id，因此 build_dataset 的 split 规则保证它们与原文同 split（不泄漏）。
 
+递归对抗（paraphrase 模式，--recursive-ratio 默认 0.2）：这部分原文不做三档改写，改为 mid/strong 串联 2~--max-rounds 轮，
+产出 augment=paraphrase_recursive，meta.rounds / meta.chain 记轮数与每轮档位；进 eval_adversarial。
+
+质量：每条结果入库前与 generate_thesis_domain 同口径清洗（去套话、Markdown，单段，截到完整句；拒答、列表体、过短不收），
+另查长度漂移（改写 0.6~1.6 倍、润色 0.8~1.25 倍）和「没改动」（与原文相似度 ≥ 0.95）；混写的每个替换句必须是一句完整的话，
+meta.ai_sentence_idx 只记真被改动的句子。不合格写 <out>.rejects.jsonl。并发走 llm_pool（--workers，持续失败熔断），
+续跑按 (doc_id, augment) 判断，某档失败或不合格的下次重试。
+
 引擎（--engine）::
 
     llm   OpenAI-compatible 接口（Qwen / DeepSeek / GLM / GPT 皆可），环境变量：
@@ -24,7 +32,7 @@
 用法::
 
     python -m ml.datasets.text.paraphrase_augment --mode paraphrase --in ml/datasets/text/data/train.jsonl \
-        --out ml/datasets/text/data/augment/paraphrase.jsonl --n 6000 --engine llm
+        --out ml/datasets/text/data/augment/paraphrase.jsonl --n 6000 --engine llm --workers 16
     python -m ml.datasets.text.paraphrase_augment --mode polish --in ... --out .../polished.jsonl --n 4000
     python -m ml.datasets.text.paraphrase_augment --mode mixcase --in ... --out .../mixcase.jsonl --n 2000
     # 合并回 train / val / test（按 doc_id 所属 split）
@@ -33,16 +41,19 @@
 from __future__ import annotations
 
 import argparse
-import concurrent.futures as cf
+import difflib
 import json
 import logging
 import os
 import random
 import re
 import time
-from collections import defaultdict
+import zlib
+from collections import Counter, defaultdict
 
-from ml.datasets.text.schema import MIN_CHARS, TextSample, iter_jsonl, normalize_source, write_jsonl
+from ml.datasets.text.generate_thesis_domain import _PREAMBLE, _REFUSAL, clean_generated
+from ml.datasets.text.llm_pool import CircuitOpen, bounded_map
+from ml.datasets.text.schema import TextSample, content_hash, iter_jsonl, normalize_source, write_jsonl
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s | %(message)s")
 log = logging.getLogger("paraphrase")
@@ -114,7 +125,7 @@ class LLMEngine:
                 if attempt == self.max_retries - 1:
                     raise
                 log.warning("LLM 调用失败（%s），%.1fs 后重试", e, delay)
-                time.sleep(delay)
+                time.sleep(delay * random.uniform(0.5, 1.5))   # 抖动：并发线程被限流时错开重试
                 delay *= 2
         return ""
 
@@ -150,64 +161,142 @@ def build_engine(name: str, **kw):
 
 
 # ---------------------------------------------------------------------------
-# 三种模式
+# 输出校验：改写 / 润色结果入库前清洗，不合格的不收
 # ---------------------------------------------------------------------------
 
-def _derive(orig: TextSample, text: str, augment: str, source: str) -> TextSample | None:
-    text = (text or "").strip()
-    if len(text) < MIN_CHARS or text == orig.text:
+# 改写后长度相对原文的允许范围：超出说明模型扩写或删了内容，已不是「同内容换说法」
+LEN_RATIO = {"paraphrase": (0.6, 1.6), "polished": (0.8, 1.25)}
+MIN_CHANGE = 0.05   # 与原文相似度 ≥ 1 - MIN_CHANGE 视为没改：润色几乎没动的人写原文标成 AI 就是标签噪声
+
+
+def check_rewrite(orig: str, raw: str, kind: str) -> tuple[str | None, str]:
+    """
+    清洗并校验一次整段改写，返回 (正文, 不合格原因)。
+    @param orig 改写前文本
+    @param raw 模型原始回复
+    @param kind 改写档位（paraphrase_* / polished）
+    @return 正文为 None 表示丢弃
+    """
+    text, reason = clean_generated(raw, "")
+    if text is None:
+        return None, reason
+    lo, hi = LEN_RATIO["polished" if kind == "polished" else "paraphrase"]
+    if not lo <= len(text) / max(len(orig), 1) <= hi:
+        return None, "length_drift"
+    if difflib.SequenceMatcher(None, orig, text, autojunk=False).ratio() >= 1 - MIN_CHANGE:
+        return None, "unchanged"
+    return text, ""
+
+
+def clean_sentence(raw: str) -> str | None:
+    """混写用的单句改写：去套话和引号，必须是一句完整的话，否则返回 None。"""
+    out = _PREAMBLE.sub("", (raw or "").strip()).strip("「」“”\"' ")
+    if not out or "\n" in out or _REFUSAL.search(out) or len(out) < 4:
         return None
+    if out[-1] not in "。！？!?；;":
+        out += "。"
+    # 多于一句说明模型展开写了，拼回去会破坏原段结构
+    return out if len([x for x in _SENT_SPLIT.split(out) if x.strip()]) == 1 else None
+
+
+def _stable_rng(seed: int, *keys: str) -> random.Random:
+    """跨进程可复现的随机源（内置 hash() 每次启动都不同）。"""
+    return random.Random(zlib.crc32("|".join([str(seed), *keys]).encode("utf-8")))
+
+
+# ---------------------------------------------------------------------------
+# 任务：每个任务对应一条输出样本，在工作线程里执行（含多轮调用），接口异常直接抛出交给熔断统计
+# ---------------------------------------------------------------------------
+
+def _derive(orig: TextSample, text: str, augment: str, source: str, model: str, **meta) -> TextSample:
     return TextSample(text=text, label=1, scenario=orig.scenario, source=source, augment=augment,
                       origin=orig.origin, doc_id=orig.doc_id, split=orig.split,
-                      meta={"parent_augment": orig.augment, "parent_label": orig.label})
+                      meta={"parent_augment": orig.augment, "parent_label": orig.label, "model": model, **meta})
 
 
-def do_paraphrase(engine, s: TextSample, kinds: list[str]) -> list[TextSample]:
-    out = []
-    for k in kinds:
-        try:
-            out_s = _derive(s, engine.rewrite(k, s.text), k, s.source)
-            if out_s:
-                out.append(out_s)
-        except Exception as e:
-            log.warning("paraphrase %s 失败 doc=%s: %s", k, s.doc_id, e)
-    return out
-
-
-def do_polish(engine, s: TextSample) -> list[TextSample]:
-    try:
-        out_s = _derive(s, engine.rewrite("polished", s.text), "polished", engine.family)
-        return [out_s] if out_s else []
-    except Exception as e:
-        log.warning("polish 失败 doc=%s: %s", s.doc_id, e)
-        return []
-
-
-def do_mixcase(engine, s: TextSample, rng: random.Random, ratio_range=(0.3, 0.6)) -> list[TextSample]:
+def run_job(engine, job: tuple) -> tuple[TextSample | None, str, str]:
+    """
+    执行一个增强任务，返回 (样本, 不合格原因, 用于复核的原始回复)。
+    @param engine 改写引擎
+    @param job (原样本, augment 类型, 参数)
+    @return 样本为 None 表示不合格
+    """
+    s, augment, arg = job
+    model = getattr(engine, "model", "rule")
+    if augment in ("paraphrase_weak", "paraphrase_mid", "paraphrase_strong", "polished"):
+        raw = engine.rewrite(augment, s.text)
+        text, reason = check_rewrite(s.text, raw, augment)
+        source = engine.family if augment == "polished" else s.source
+        return (_derive(s, text, augment, source, model) if text else None), reason, raw
+    if augment == "paraphrase_recursive":
+        # 递归对抗：上一轮的输出作为下一轮输入，每轮都过校验，并与最初原文比长度漂移
+        text, chain = s.text, []
+        for kind in arg:
+            raw = engine.rewrite(kind, text)
+            new, reason = check_rewrite(text, raw, kind)
+            if new is None:
+                return None, f"round{len(chain) + 1}_{reason}", raw
+            lo, hi = LEN_RATIO["paraphrase"]
+            if not lo <= len(new) / len(s.text) <= hi:
+                return None, f"round{len(chain) + 1}_length_drift", raw
+            text = new
+            chain.append(kind)
+        # 多轮可能绕回接近原文的说法，最终结果也要和最初原文拉开
+        if difflib.SequenceMatcher(None, s.text, text, autojunk=False).ratio() >= 1 - MIN_CHANGE:
+            return None, "unchanged", text
+        return _derive(s, text, augment, s.source, model, rounds=len(chain), chain=chain), "", ""
+    # mixcase：30~60% 句子换成改写句，任一句不合格整条不收
     sents = [x for x in _SENT_SPLIT.split(s.text) if x.strip()]
-    if len(sents) < 4:
-        return []
-    n_swap = max(1, int(len(sents) * rng.uniform(*ratio_range)))
-    idx = sorted(rng.sample(range(len(sents)), n_swap))
-    try:
-        for i in idx:
-            new = engine.rewrite("sentence", sents[i]).strip()
-            if new and len(new) >= 4:
-                sents[i] = new if new[-1] in "。！？!?；;" else new + "。"
-    except Exception as e:
-        log.warning("mixcase 失败 doc=%s: %s", s.doc_id, e)
-        return []
-    out_s = _derive(s, "".join(sents), "mixcase", engine.family)
-    if out_s:
-        out_s.meta["ai_sentence_idx"] = idx
-    return [out_s] if out_s else []
+    orig_sents = list(sents)
+    rng = _stable_rng(arg, s.doc_id)
+    idx = sorted(rng.sample(range(len(sents)), max(1, int(len(sents) * rng.uniform(0.3, 0.6)))))
+    for i in idx:
+        raw = engine.rewrite("sentence", sents[i])
+        new = clean_sentence(raw)
+        if new is None:
+            return None, "bad_sentence", raw
+        sents[i] = new
+    # 只记真被改动的句子：模型原样返回的句子仍是人写的，记成 AI 句会让句级标注出错
+    idx = [i for i in idx if sents[i] != orig_sents[i]]
+    text = "".join(sents)
+    if not idx or difflib.SequenceMatcher(None, s.text, text, autojunk=False).ratio() >= 1 - MIN_CHANGE:
+        return None, "unchanged", text
+    return _derive(s, text, "mixcase", engine.family, model, ai_sentence_idx=idx), "", ""
+
+
+def plan_jobs(args: argparse.Namespace, pool: list[TextSample], kinds: list[str], done: set[tuple]):
+    """展开任务，跳过已产出的 (doc_id, augment)。"""
+    for s in pool:
+        if args.mode == "paraphrase":
+            rng = _stable_rng(args.seed, "recursive", s.doc_id)
+            if rng.random() < args.recursive_ratio:
+                rounds = rng.randint(2, max(2, args.max_rounds))
+                chain = [rng.choice(("paraphrase_mid", "paraphrase_strong")) for _ in range(rounds)]
+                todo = [("paraphrase_recursive", chain)]
+            else:
+                todo = [(k, None) for k in kinds]
+        elif args.mode == "polish":
+            todo = [("polished", None)]
+        else:
+            if len([x for x in _SENT_SPLIT.split(s.text) if x.strip()]) < 4:
+                continue
+            todo = [("mixcase", args.seed)]
+        for augment, arg in todo:
+            if (s.doc_id, augment) not in done:
+                yield s, augment, arg
 
 
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
 
-def generate(args: argparse.Namespace) -> None:
+def generate(args: argparse.Namespace) -> Counter:
+    """
+    并发增强：工作线程执行任务（llm_pool.bounded_map），主线程去重、写文件；不合格写 <out>.rejects.jsonl。
+    续跑按 (doc_id, augment) 判断，某一档失败或不合格的下次会重试。
+    @param args 命令行参数
+    @return 各结果计数
+    """
     rng = random.Random(args.seed)
     engine = build_engine(args.engine, seed=args.seed, model=args.model, temperature=args.temperature) \
         if args.engine == "llm" else build_engine("rule", seed=args.seed)
@@ -219,35 +308,55 @@ def generate(args: argparse.Namespace) -> None:
     pool = pool[: args.n]
     log.info("mode=%s engine=%s(%s) 候选 %d 条", args.mode, args.engine, getattr(engine, "model", "rule"), len(pool))
 
-    # 断点续跑：已产出的 doc_id 跳过
-    done: set[str] = set()
+    done: set[tuple] = set()
+    seen: set[str] = set()
     if os.path.exists(args.out):
-        done = {s.doc_id for s in iter_jsonl(args.out)}
-        log.info("续跑：已存在 %d 个 doc_id", len(done))
-    pool = [s for s in pool if s.doc_id not in done]
+        for s in iter_jsonl(args.out):
+            done.add((s.doc_id, s.augment))
+            seen.add(content_hash(s.text))
+        log.info("续跑：已存在 %d 条", len(done))
     kinds = [k for k in ("paraphrase_weak", "paraphrase_mid", "paraphrase_strong")
              if (args.engine == "llm" or k == "paraphrase_weak")] if args.mode == "paraphrase" else []
     if args.kinds:
         kinds = [k for k in kinds if k in args.kinds.split(",")]
-
-    def work(s: TextSample) -> list[TextSample]:
-        if args.mode == "paraphrase":
-            return do_paraphrase(engine, s, kinds)
-        if args.mode == "polish":
-            return do_polish(engine, s)
-        return do_mixcase(engine, s, random.Random(hash(s.doc_id) & 0xFFFF))
+    if args.engine != "llm":
+        args.recursive_ratio = 0.0   # 规则引擎只有 weak 档，做不了递归对抗
 
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
-    n_out = 0
-    with open(args.out, "a", encoding="utf-8") as f, cf.ThreadPoolExecutor(max_workers=args.workers) as ex:
-        for i, results in enumerate(ex.map(work, pool)):
-            for r in results:
-                f.write(r.to_json() + "\n")
-                n_out += 1
-            if i % 50 == 0:
-                f.flush()
-                log.info("进度 %d/%d，产出 %d", i, len(pool), n_out)
-    log.info("完成：%d 条 → %s", n_out, args.out)
+    rejects = os.path.splitext(args.out)[0] + ".rejects.jsonl"
+    cnt: Counter = Counter()
+    jobs = plan_jobs(args, pool, kinds, done)
+    with open(args.out, "a", encoding="utf-8") as f, open(rejects, "a", encoding="utf-8") as fr:
+        try:
+            for (s, augment, _), result, exc in bounded_map(lambda j: run_job(engine, j), jobs, args.workers):
+                if exc is not None:
+                    cnt["api_error"] += 1
+                    log.warning("%s 调用失败 doc=%s: %s", augment, s.doc_id, exc)
+                    continue
+                sample, reason, raw = result
+                if sample is not None and content_hash(sample.text) in seen:
+                    sample, reason = None, "duplicate"
+                if sample is None:
+                    cnt[f"{augment}:{reason}"] += 1
+                    fr.write(json.dumps({"doc_id": s.doc_id, "augment": augment, "reason": reason, "text": raw},
+                                        ensure_ascii=False) + "\n")
+                    continue
+                seen.add(content_hash(sample.text))
+                f.write(sample.to_json() + "\n")
+                cnt[f"{augment}:ok"] += 1
+                if sum(cnt.values()) % 200 == 0:
+                    f.flush()
+                    fr.flush()
+                    log.info("进度：%s", dict(cnt))
+        except CircuitOpen as e:
+            log.error("%s", e)
+            cnt["circuit_open"] = 1
+    ok = sum(v for k, v in cnt.items() if k.endswith(":ok"))
+    bad = sum(v for k, v in cnt.items() if ":" in k and not k.endswith(":ok"))
+    if ok + bad and bad / (ok + bad) > 0.2:
+        log.warning("不合格率 %.0f%% 偏高，先抽看 %s 再决定是否继续用这个模型", 100 * bad / (ok + bad), rejects)
+    log.info("完成：%s → %s；不合格见 %s", dict(cnt), args.out, rejects)
+    return cnt
 
 
 def merge(data_dir: str) -> None:
@@ -283,6 +392,102 @@ def merge(data_dir: str) -> None:
     log.info("merge 完成：%s", dict(added))
 
 
+class _ScriptedEngine:
+    """自测用：按档位返回可预期的改写；文本带标记时模拟各种不合格回复或接口故障。"""
+
+    family = "qwen"
+    model = "stub-qwen"
+    SWAP = {"研究": "探讨", "方法": "方式", "提出": "给出", "结果": "结论", "分析": "剖析"}
+
+    def _mutate(self, text: str) -> str:
+        sents = [x for x in _SENT_SPLIT.split(text) if x.strip()]
+        out = "".join(sents[1:] + sents[:1])   # 句序轮转一位，多轮不会转回原文
+        for a, b in self.SWAP.items():
+            out = out.replace(a, b)
+        return out
+
+    def rewrite(self, kind: str, text: str) -> str:
+        if "【故障】" in text:
+            raise ConnectionError("模拟接口故障")
+        if kind == "paraphrase_weak":
+            return text                                        # 没改 → unchanged
+        if kind == "paraphrase_mid":
+            return "好的，以下是改写后的文本：\n\n" + self._mutate(text)   # 套话会被清掉
+        if kind == "paraphrase_strong":
+            return "**改写**\n" + self._mutate(text).replace("进一步", "更深入地").replace("此外", "另外")
+        if kind == "polished":
+            return text * 2 if "【扩写】" in text else self._mutate(text)
+        if "【展开】" in text:
+            return "这是第一句。这是展开的第二句。"                # 单句改写写成两句 → bad_sentence
+        if kind == "sentence":
+            return "从整体上看，" + self._mutate(text)
+        return self._mutate(text)
+
+
+def _selftest() -> None:
+    """离线自测：各档校验、递归对抗、续跑按 (doc_id, augment) 补齐、混写可复现、接口故障计数。"""
+    import tempfile
+
+    sents = ["本研究提出了一种新的交通流量预测方法。", "实验结果表明该方法在多个数据集上表现稳定。",
+             "我们进一步分析了不同参数对结果的影响。", "此外还讨论了方法在实际部署中的局限。",
+             "最后对后续研究方向进行了展望和总结。"]
+    body = "".join(sents) * 2
+
+    def sample(i: int, label: int, extra: str = "") -> TextSample:
+        return TextSample(text=f"第{i}号样本：" + extra + body, label=label, scenario="academic_master",
+                          source="deepseek" if label else "human", origin="custom", doc_id=f"d{i}")
+
+    with tempfile.TemporaryDirectory() as d:
+        inp = os.path.join(d, "in.jsonl")
+        rows = [sample(i, 1) for i in range(40)] + [sample(100, 1, "【故障】")]
+        rows += [sample(200 + i, 0) for i in range(10)] + [sample(300, 0, "【扩写】"), sample(301, 0, "【展开】")]
+        write_jsonl(inp, rows)
+        global build_engine
+        saved = build_engine
+        build_engine = lambda name, **kw: _ScriptedEngine()
+        try:
+            def args_for(mode: str, out: str) -> argparse.Namespace:
+                return argparse.Namespace(mode=mode, input=inp, out=out, n=1000, split="", kinds="", engine="llm",
+                                          model=None, temperature=0.8, workers=8, seed=7, recursive_ratio=0.25,
+                                          max_rounds=3)
+
+            out = os.path.join(d, "para.jsonl")
+            cnt = generate(args_for("paraphrase", out))
+            got = list(iter_jsonl(out))
+            rec = [s for s in got if s.augment == "paraphrase_recursive"]
+            assert cnt["api_error"] >= 1 and cnt["paraphrase_weak:unchanged"] > 0 and not any(
+                s.augment == "paraphrase_weak" for s in got), cnt
+            assert rec and all(2 <= s.meta["rounds"] <= 3 and len(s.meta["chain"]) == s.meta["rounds"] for s in rec)
+            assert all("\n" not in s.text and not s.text.startswith(("好的", "*")) and s.source == "deepseek"
+                       and s.label == 1 and s.meta["model"] == "stub-qwen" for s in got)
+            keys = {(s.doc_id, s.augment) for s in got}
+            assert len(keys) == len(got), "同一 (doc_id, augment) 写了两次"
+            # 续跑：删掉一半后重跑，按 (doc_id, augment) 正好补齐
+            write_jsonl(out, got[: len(got) // 2])
+            generate(args_for("paraphrase", out))
+            assert {(s.doc_id, s.augment) for s in iter_jsonl(out)} == keys
+
+            out = os.path.join(d, "polish.jsonl")
+            cnt = generate(args_for("polish", out))
+            got = list(iter_jsonl(out))
+            assert cnt["polished:length_drift"] == 1 and len(got) == 11, cnt
+            assert all(s.augment == "polished" and s.label == 1 and s.source == "qwen" for s in got)
+
+            mixed = []
+            for k in range(2):   # 两次独立运行，混写换掉的句子位置应一致
+                out = os.path.join(d, f"mix{k}.jsonl")
+                cnt = generate(args_for("mixcase", out))
+                mixed.append({s.doc_id: s.meta["ai_sentence_idx"] for s in iter_jsonl(out)})
+            assert cnt["mixcase:bad_sentence"] == 1 and len(mixed[0]) == 11 and mixed[0] == mixed[1], (cnt, mixed)
+        finally:
+            build_engine = saved
+
+    ok, why = check_rewrite(body, "抱歉，我无法完成。", "paraphrase_mid")
+    assert ok is None and why == "refusal"
+    print(f"paraphrase_augment selftest ok：递归对抗 {len(rec)} 条（2~3 轮），未改写 / 长度漂移 / 单句展开均被拒，"
+          f"套话已清，续跑按档位补齐，混写跨运行可复现")
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--mode", choices=["paraphrase", "polish", "mixcase"])
@@ -296,8 +501,15 @@ def main() -> None:
     p.add_argument("--temperature", type=float, default=0.8)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--recursive-ratio", type=float, default=0.2,
+                   help="paraphrase 模式下做递归对抗改写（2~max-rounds 轮 mid/strong 串联）的样本占比")
+    p.add_argument("--max-rounds", type=int, default=3)
+    p.add_argument("--selftest", action="store_true")
     p.add_argument("--merge", metavar="DATA_DIR", help="把 DATA_DIR/augment/*.jsonl 合并进 train/val/test")
     args = p.parse_args()
+    if args.selftest:
+        _selftest()
+        return
     if args.merge:
         merge(args.merge)
         return

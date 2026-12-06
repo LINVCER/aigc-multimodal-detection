@@ -4,7 +4,7 @@
 
     eval_in_domain.jsonl        test.jsonl 里 augment=none 的样本
     eval_cross_generator.jsonl  held_out.jsonl（build_dataset --held-out-sources 产出的未见生成器 AI 样本）+ 等量 human
-    eval_adversarial.jsonl      test 里 paraphrase_mid / paraphrase_strong + 等量 human（改写鲁棒）
+    eval_adversarial.jsonl      test 里 paraphrase_mid / paraphrase_strong / paraphrase_recursive + 等量 human（改写鲁棒）
     eval_polished.jsonl         test 里 polished + 等量 human（Fraser「差于随机」区间，单独盯）
     eval_mixed.jsonl            test 里 mixcase + polished + 等量 human（人机混写）
     eval_short_text.jsonl       short.jsonl（50-119 字）
@@ -55,7 +55,7 @@ def build(data_dir: str, extra: dict[str, str], seed: int, min_size: int) -> Non
     if held:
         sets["cross_generator"] = _with_human([s for s in held if s.label == 1], human, rng)
 
-    adv = [s for s in test if s.augment in ("paraphrase_mid", "paraphrase_strong")]
+    adv = [s for s in test if s.augment in ("paraphrase_mid", "paraphrase_strong", "paraphrase_recursive")]
     if adv:
         sets["adversarial"] = _with_human(adv, human, rng)
 

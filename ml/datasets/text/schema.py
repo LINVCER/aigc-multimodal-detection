@@ -51,6 +51,7 @@ AUGMENTS: tuple[str, ...] = (
     "paraphrase_weak",
     "paraphrase_mid",
     "paraphrase_strong",
+    "paraphrase_recursive",   # 递归对抗：mid/strong 串联改写 2~3 轮，meta.rounds 记轮数
     "polished",
     "mixcase",           # 句级人机拼接，label=1，用于 mixed evals
 )
