@@ -1,6 +1,7 @@
 # NLP 课程实验：中文 AI 生成文本检测（DetectRL-ZH）
 
 > 2026-12 · 分支 `course/nlp-detectrl` · 一键脚本 `training/scripts/course_nlp.sh` · 配置 `ml/configs/text/course/`
+> 实验执行须遵守 [实验规范](实验规范.md)。
 > 用途：《自然语言处理》课程项目（2026–2027 第一学期）。在产品文本检测链路上，用公开基准 DetectRL-ZH 做可复现的对照与消融实验。
 
 ## 1. 许可与边界
