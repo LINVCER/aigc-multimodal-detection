@@ -54,26 +54,62 @@
 ```bash
 git fetch && git checkout course/nlp-detectrl
 bash training/scripts/course_nlp.sh data     # clone NLPCC-2025-Task1 并转换数据
-bash training/scripts/course_nlp.sh smoke    # 200 条 dry-run，验证环境
-bash training/scripts/course_nlp.sh all      # data → 6 组依次 train + eval → 打包
+bash training/scripts/course_nlp.sh smoke    # 200 条 dry-run + 零样本各 16 条，验证环境、模型下载和显存
+bash training/scripts/course_nlp.sh all      # data → c1–c6 → c1/c3 补种子 43、44 → 零样本 → 打包
 ```
+
+`all` 依次执行以下内容：
+
+| 阶段 | 内容 | 次数 |
+|---|---|---|
+| c1–c6 | 每组训练一次，按 0.5 阈值和 val Youden 阈值各评测一次 | 6 次训练 |
+| seeds | c1、c3 用种子 43、44 重跑（实验规范 §4） | 4 次训练 |
+| zeroshot | Qwen2.5-1.5B（observer）和 Qwen2.5-1.5B-Instruct（performer）对 val、6 套评测集、train 打分，再在 val 上定阈值，最后评测 | 约 4.6 万条文本 |
 
 也可以单独执行：
 
 ```bash
-bash training/scripts/course_nlp.sh train c3-fusion
-bash training/scripts/course_nlp.sh eval  c3-fusion
+bash training/scripts/course_nlp.sh train c3-fusion        # 默认种子（42）
+bash training/scripts/course_nlp.sh train c3-fusion 43     # 指定种子，产物目录为 c3-fusion-s43/
+bash training/scripts/course_nlp.sh eval  c3-fusion 43
+bash training/scripts/course_nlp.sh seeds
+bash training/scripts/course_nlp.sh zeroshot               # 可设 ZS_BATCH（默认 8）、ZS_OBSERVER、ZS_PERFORMER
 bash training/scripts/course_nlp.sh pack
 ```
 
-- 耗时为粗估，未实测：A100 上单组约 20–40 分钟，6 组共 2–4 小时。
-- 每组产出写在 `ml/checkpoints/text/course/<exp>/`，包括：
-  - `best.pth`
-  - `metrics.json`
-  - `eval-report.json`：6 套评测集的指标，attack 集另有 `by_augment` 细分
-  - `config.snapshot.yaml`
-- 日志写到 `<exp>.train.log` 和 `<exp>.eval.log`。
-- `pack` 只打包指标、配置快照和日志，**不含权重**。产物为 `course-results-<时间>.tar.gz`，回传它即可。
+### 耗时（粗估，未实测）
+
+- A100 上单组训练约 20–40 分钟，10 次训练共 3.5–7 小时。
+- 零样本打分约 0.5–1 小时。
+- 显存不足时调小 `ZS_BATCH`。
+
+### 产物
+
+每组产出写在 `ml/checkpoints/text/course/<exp>[-s<种子>]/`：
+
+| 文件 | 内容 |
+|---|---|
+| `best.pth` | 权重，不回传 |
+| `metrics.json` | val 指标与各类阈值 |
+| `eval-report.json` | 6 套评测集指标（校准后 0.5 阈值，主结果），attack 集另有 `by_augment` 细分 |
+| `eval-report.youden.json` | 同上，改用 val 上的 Youden 阈值 |
+| `run-meta.json` | git commit、工作区是否有改动、GPU 型号与显存峰值、库版本、种子、训练时长 |
+| `config.snapshot.yaml` | 实际生效的配置（含覆盖后的种子） |
+
+零样本方法的产出写在 `ml/checkpoints/text/course/zeroshot/`：
+
+| 文件 | 内容 |
+|---|---|
+| `scores/<split>.jsonl` | 每条样本的 4 种原始分数和文本指纹（不含原文），供第二阶段使用 |
+| `z1-loglik/` … `z4-binoculars/eval-report.json` | 各方法评测结果 |
+| `run-meta.score.json` / `run-meta.eval.json` | 运行信息 |
+
+日志写到 `ml/checkpoints/text/course/` 下：
+
+- `<exp>.train.log`、`<exp>.eval.log`、`<exp>.eval-youden.log`
+- `zeroshot.score.log`、`zeroshot.eval.log`
+
+`pack` 打包指标、配置快照、运行信息、日志和零样本分数，**不含权重**。产物为 `course-results-<时间>.tar.gz`，回传它即可。
 
 ## 5. 为课程实验修复的训练链路问题
 
@@ -104,11 +140,10 @@ bash training/scripts/course_nlp.sh pack
 
 ## 7. 后续计划
 
-1. **基线**：代码放在 `ml/experiments/course_nlp/`，不改产品代码。
-   - TF-IDF（字 1–3gram）+ LR / SVM
-   - 文体特征 + LR
-   - 零样本方法：Log-Likelihood、Log-Rank、Fast-DetectGPT、Binoculars，基于 Qwen2.5-1.5B / Instruct
-2. **创新点**：把零样本概率特征作为融合模型的第四路输入，并做消融。
-3. **分析与报告**：
+1. **已完成**：多种子重复实验、Youden 阈值评测、运行信息记录、零样本基线（z1–z4：Log-Likelihood、Log-Rank、Fast-DetectGPT、Binoculars）。
+2. **传统基线**：TF-IDF（字 1–3gram）+ LR / SVM、文体特征 + LR，代码放在 `ml/experiments/course_nlp/`，在本地 CPU 上跑。
+3. **结果汇总脚本**：从各组评测报告和 `run-meta.json` 生成 `results.md`，多种子取均值和标准差。
+4. **创新点**：把零样本分数作为融合模型的第四路输入（f 系列），并做消融。
+5. **分析与报告**：
    - 图表：主结果表、长度曲线、攻击细分、混淆矩阵、token 概率热力图、特征分布
    - 课程报告按模板写 3000–5000 字，放在本目录
