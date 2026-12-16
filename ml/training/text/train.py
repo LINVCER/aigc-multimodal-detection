@@ -40,6 +40,7 @@ from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
 
 from ml.common.checkpoint import save_checkpoint
 from ml.common.fusion_model import ARCH_FUSION, FusionAIGCDetector, freeze_backbone_except_last
+from ml.common.run_meta import write_run_meta
 from ml.common.surface_features import SURFACE_DIM, SURFACE_FEATURE_VERSION, SurfaceScaler
 from ml.datasets.text.schema import SOURCE_FAMILIES
 from ml.training.text.calibration import (
@@ -63,6 +64,25 @@ log = logging.getLogger("train")
 def load_config(path: str) -> dict:
     with open(path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
+
+
+def apply_seed_override(cfg: dict, seed: int) -> dict:
+    """
+    用命令行种子覆盖配置，用于同一配置的多种子重复实验
+    只改训练随机性（模型初始化 / dropout / batch 顺序 / 在线增强）；训练集采样由 data.sample_seed 控制，
+    未配置时固定为配置文件原来的 train.seed，保证各种子看到同一份训练样本。
+    输出目录与版本号追加 -s{seed} 后缀，避免覆盖默认种子的结果
+    @param cfg 已加载的配置字典（原地修改）
+    @param seed 新的训练种子
+    @return 修改后的配置字典
+    """
+    tcfg, dcfg, ocfg = cfg["train"], cfg["data"], cfg["output"]
+    dcfg.setdefault("sample_seed", int(tcfg.get("seed", 42)))
+    tcfg["seed"] = int(seed)
+    ocfg["checkpoint_dir"] = ocfg["checkpoint_dir"].rstrip("/\\") + f"-s{seed}/"
+    if cfg.get("version"):
+        cfg["version"] = f"{cfg['version']}-s{seed}"
+    return cfg
 
 
 def _autocast(precision: str, device: torch.device):
@@ -136,12 +156,15 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
           dry_run: bool = False) -> dict:
     mcfg, dcfg, tcfg = cfg["model"], cfg["data"], cfg["train"]
     ccfg, ocfg, mlf = cfg.get("calibration", {}), cfg["output"], cfg.get("mlflow", {})
-    set_seed(int(tcfg.get("seed", 42)))
+    seed = int(tcfg.get("seed", 42))
+    # 训练集采样种子与训练种子分开：多种子重复实验只改训练随机性，不改训练样本；未配置时与 seed 一致（兼容旧配置）
+    sample_seed = int(dcfg.get("sample_seed", seed))
+    set_seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     precision = str(tcfg.get("precision", "bf16")).lower()
     if device.type == "cuda" and precision == "bf16" and not torch.cuda.is_bf16_supported():
         precision = "fp16"
-    log.info("device=%s precision=%s", device, precision)
+    log.info("device=%s precision=%s seed=%d sample_seed=%d", device, precision, seed, sample_seed)
 
     arch = mcfg.get("arch", ARCH_FUSION)
     use_cnn = arch == ARCH_FUSION and bool(mcfg.get("use_cnn", True))
@@ -155,9 +178,9 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
     val_raw = load_jsonl(dcfg["val_jsonl"], min_chars=min_chars)
     log.info("raw train=%d val=%d", len(train_raw), len(val_raw))
     if dcfg.get("augment_mix"):
-        train_raw = augment_mix_sampler(train_raw, dcfg["augment_mix"], seed=int(tcfg.get("seed", 42)))
+        train_raw = augment_mix_sampler(train_raw, dcfg["augment_mix"], seed=sample_seed)
     train_samples = scenario_balanced_sampler(
-        train_raw, dcfg.get("scenario_mix", {}), total=dcfg.get("train_total"), seed=int(tcfg.get("seed", 42)),
+        train_raw, dcfg.get("scenario_mix", {}), total=dcfg.get("train_total"), seed=sample_seed,
     )
     if max_train_samples:
         train_samples = train_samples[:max_train_samples]
@@ -169,14 +192,14 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
         mcfg["backbone"], trust_remote_code=True,
         local_files_only=bool(mcfg.get("local_files_only")) or os.path.isdir(mcfg["backbone"]),
     )
-    scaler = fit_surface_scaler(train_samples, seed=int(tcfg.get("seed", 42))) if use_surface else SurfaceScaler()
+    scaler = fit_surface_scaler(train_samples, seed=sample_seed) if use_surface else SurfaceScaler()
 
     oa = dcfg.get("online_augment", {}) or {}
     train_ds = TextAIGCDataset(
         train_samples, tokenizer, max_length=int(dcfg.get("max_length", 512)), scaler=scaler, use_surface=use_surface,
         augment_prob=float(oa.get("prob", 0.0)),
         augment_kw={k: float(v) for k, v in oa.items() if k.startswith("p_")},
-        seed=int(tcfg.get("seed", 42)),
+        seed=seed,
     )
     val_ds = TextAIGCDataset(val_raw, tokenizer, max_length=int(dcfg.get("max_length", 512)), scaler=scaler,
                              use_surface=use_surface, augment_prob=0.0)
@@ -328,7 +351,8 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
                 "surface_feature_version": SURFACE_FEATURE_VERSION, "surface_scaler": scaler.to_dict(),
                 "use_cnn": use_cnn, "use_surface": use_surface,
                 "num_sources": num_sources, "source_families": list(SOURCE_FAMILIES) if num_sources else [],
-                "num_classes": 2, "trained_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "num_classes": 2, "seed": seed, "sample_seed": sample_seed,
+                "trained_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
             if not dry_run:
                 save_checkpoint(best_state_path, model, hparams, params.temperature, params.platt_a, params.platt_b,
@@ -414,6 +438,10 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
     best_metrics["train_samples"] = len(train_samples)
     with open(os.path.join(out_dir, "metrics.json"), "w", encoding="utf-8") as f:
         json.dump(best_metrics, f, ensure_ascii=False, indent=2, default=float)
+    if not dry_run:
+        write_run_meta(out_dir, {"stage": "train", "version": cfg.get("version"), "seed": seed,
+                                 "sample_seed": sample_seed, "train_time_sec": best_metrics["train_time_sec"],
+                                 "train_samples": len(train_samples), "epochs": epochs, "precision": precision})
     if mlrun:
         import mlflow
         mlflow.log_artifact(os.path.join(out_dir, "metrics.json"))
@@ -442,8 +470,12 @@ def main() -> None:
     p.add_argument("--max-train-samples", type=int, default=None, help="冒烟用：截断训练集")
     p.add_argument("--epochs", type=int, default=None, help="覆盖 yaml 里的 epochs")
     p.add_argument("--dry-run", action="store_true", help="只跑几个 step 验证链路，不落盘")
+    p.add_argument("--seed", type=int, default=None,
+                   help="多种子重复实验：覆盖 train.seed，输出目录与版本号追加 -s{seed}；训练采样不变")
     args = p.parse_args()
     cfg = load_config(args.config)
+    if args.seed is not None:
+        apply_seed_override(cfg, args.seed)
     train(cfg, max_train_samples=args.max_train_samples, epochs_override=args.epochs, dry_run=args.dry_run)
 
 

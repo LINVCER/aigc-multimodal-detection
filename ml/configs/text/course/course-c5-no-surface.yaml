@@ -36,6 +36,7 @@ data:
   max_length: 512
   min_chars: 0                               # DetectRL 自带长度分布，不再按 120 字过滤
   train_total: 16200                         # 人类 8100 全取 + AI 等量采样 → 1:1，与测试集先验一致
+  sample_seed: 42                            # 训练集采样种子，与 train.seed 分开：多种子重复时训练样本不变
   scenario_mix: {}                           # 按数据自身场景分布（asap / cnewsum / csl 各 1/3）
   augment_mix: {}
   online_augment:
