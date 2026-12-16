@@ -233,8 +233,17 @@ class TextAIGCDataset(Dataset):
         }
 
 
-def build_collate(pad_token_id: int) -> Callable[[list[dict]], dict]:
-    def collate(batch: list[dict]) -> dict:
+class _Collate:
+    """
+    动态 padding 的 collate。写成顶层类而非闭包：Windows / macOS 的 DataLoader 多进程用 spawn，
+    闭包无法被 pickle，num_workers>0 时会直接报错
+    """
+
+    def __init__(self, pad_token_id: int) -> None:
+        self.pad_token_id = pad_token_id
+
+    def __call__(self, batch: list[dict]) -> dict:
+        pad_token_id = self.pad_token_id
         max_len = max(len(b["input_ids"]) for b in batch)
         ids = torch.full((len(batch), max_len), pad_token_id, dtype=torch.long)
         mask = torch.zeros((len(batch), max_len), dtype=torch.long)
@@ -251,4 +260,12 @@ def build_collate(pad_token_id: int) -> Callable[[list[dict]], dict]:
             "scenario": [b["scenario"] for b in batch],
             "augment": [b["augment"] for b in batch],
         }
-    return collate
+
+
+def build_collate(pad_token_id: int) -> Callable[[list[dict]], dict]:
+    """
+    构建动态 padding 的 collate 函数
+    @param pad_token_id tokenizer 的 pad id
+    @return 可 pickle 的 collate 可调用对象
+    """
+    return _Collate(pad_token_id)

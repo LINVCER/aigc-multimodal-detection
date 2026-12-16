@@ -144,7 +144,8 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
     log.info("device=%s precision=%s", device, precision)
 
     arch = mcfg.get("arch", ARCH_FUSION)
-    use_surface = arch == ARCH_FUSION
+    use_cnn = arch == ARCH_FUSION and bool(mcfg.get("use_cnn", True))
+    use_surface = arch == ARCH_FUSION and bool(mcfg.get("use_surface", True))
     num_sources = len(SOURCE_FAMILIES) if mcfg.get("use_source_head") else 0
     epochs = int(epochs_override or tcfg["epochs"])
 
@@ -194,6 +195,7 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
         surface_dim=SURFACE_DIM, surface_hidden=int(mcfg.get("surface_hidden", 64)),
         num_sources=num_sources, gradient_checkpointing=bool(mcfg.get("gradient_checkpointing")),
         local_files_only=bool(mcfg.get("local_files_only")) or os.path.isdir(mcfg["backbone"]),
+        use_cnn=use_cnn, use_surface=use_surface,
     ).to(device)
     frozen, total_layers = freeze_backbone_except_last(model, int(tcfg.get("unfreeze_layers", 8)))
     if float(tcfg.get("fgm_epsilon", 0)) > 0:
@@ -204,8 +206,8 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
             p.requires_grad = True
         log.info("FGM 开启：已解冻 word embeddings 以提供扰动梯度")
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    log.info("arch=%s params=%.1fM trainable=%.1fM frozen_layers=%d/%d",
-             arch, sum(p.numel() for p in model.parameters()) / 1e6, n_train / 1e6, frozen, total_layers)
+    log.info("arch=%s cnn=%s surface=%s params=%.1fM trainable=%.1fM frozen_layers=%d/%d",
+             arch, use_cnn, use_surface, sum(p.numel() for p in model.parameters()) / 1e6, n_train / 1e6, frozen, total_layers)
 
     lw = tcfg.get("layerwise_lr") or {}
     groups = build_param_groups(
@@ -266,17 +268,26 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
         labels = batch["label"].to(device, non_blocking=True)
         surf = batch["surface"].to(device, non_blocking=True) if use_surface else None
         need_extra = bool(src_w or supcon)
+
+        def run_model():
+            """
+            统一模型输出为 (logits, source_logits, emb) 三元组
+            @return 不需要溯源 / 对比表示时后两项为 None（模型此时只返回 logits 张量，直接解包会报错）
+            """
+            out = model(ids, mask, surf, return_source=need_extra, return_emb=need_extra)
+            return out if isinstance(out, tuple) else (out, None, None)
+
         with _autocast(precision, device):
             if rdrop_alpha > 0:
-                l1, s1, e1 = model(ids, mask, surf, return_source=need_extra, return_emb=need_extra)
-                l2, s2, e2 = model(ids, mask, surf, return_source=need_extra, return_emb=need_extra)
+                l1, s1, e1 = run_model()
+                l2, s2, e2 = run_model()
                 loss = 0.5 * (criterion(l1, labels) + criterion(l2, labels)) + rdrop_alpha * rdrop_kl(l1, l2)
                 logits, src_logits, emb = l1, s1, (None if e1 is None else 0.5 * (e1 + e2))
                 if src_w and s1 is not None:
                     sid = batch["source_id"].to(device)
                     loss = loss + src_w * 0.5 * (source_criterion(s1, sid) + source_criterion(s2, sid))
             else:
-                logits, src_logits, emb = model(ids, mask, surf, return_source=need_extra, return_emb=need_extra)
+                logits, src_logits, emb = run_model()
                 loss = criterion(logits, labels)
                 if src_w and src_logits is not None:
                     loss = loss + src_w * source_criterion(src_logits, batch["source_id"].to(device))
@@ -315,6 +326,7 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
                 "cnn_kernels": list(mcfg.get("cnn_kernels", (2, 3, 5))), "cnn_filters": int(mcfg.get("cnn_filters", 128)),
                 "surface_hidden": int(mcfg.get("surface_hidden", 64)), "surface_dim": SURFACE_DIM,
                 "surface_feature_version": SURFACE_FEATURE_VERSION, "surface_scaler": scaler.to_dict(),
+                "use_cnn": use_cnn, "use_surface": use_surface,
                 "num_sources": num_sources, "source_families": list(SOURCE_FAMILIES) if num_sources else [],
                 "num_classes": 2, "trained_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
