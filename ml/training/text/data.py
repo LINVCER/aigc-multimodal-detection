@@ -70,7 +70,11 @@ def scenario_balanced_sampler(
     for s in samples:
         by_sc[s.scenario].append(s)
     total = total or sum(len(v) for v in by_sc.values())
-    weights = {sc: float(mix.get(sc, 0.0)) for sc in SCENARIOS}
+    weights = {sc: float((mix or {}).get(sc, 0.0)) for sc in SCENARIOS}
+    if sum(weights.values()) <= 0:
+        # 未配置 scenario_mix（或全为 0）时按数据自身的场景分布采样；
+        # 此前这里会让每个场景都分到 0 条，静默返回空训练集
+        weights = {sc: float(len(by_sc.get(sc, []))) for sc in SCENARIOS}
     wsum = sum(weights.values()) or 1.0
     weights = {k: v / wsum for k, v in weights.items()}
 
@@ -87,7 +91,9 @@ def scenario_balanced_sampler(
         picked = _take(pos, half, rng) + _take(neg, want - half, rng)
         if len(picked) < want:   # 一侧不足则另一侧补
             short = want - len(picked)
-            spare = [x for x in pool if x not in picked]
+            # 按对象身份去重：dataclass 的 == 会逐字段比较，`x not in picked` 在数万条时是 O(n²)
+            picked_ids = {id(x) for x in picked}
+            spare = [x for x in pool if id(x) not in picked_ids]
             picked += _take(spare, short, rng)
         out.extend(picked)
         remaining -= len(picked)

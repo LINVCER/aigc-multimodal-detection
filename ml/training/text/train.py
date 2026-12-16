@@ -196,6 +196,13 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
         local_files_only=bool(mcfg.get("local_files_only")) or os.path.isdir(mcfg["backbone"]),
     ).to(device)
     frozen, total_layers = freeze_backbone_except_last(model, int(tcfg.get("unfreeze_layers", 8)))
+    if float(tcfg.get("fgm_epsilon", 0)) > 0:
+        # FGM 需要 word embedding 的梯度来算扰动方向；部分解冻会把 embeddings 一起冻住，
+        # 此前 FGM 因此静默失效（attack 不扰动，却仍多跑一次同样的 forward/backward）。
+        # 这里把 word embedding 单独解冻，归入分层 LR 的 bottom 组（小步长）
+        for p in model.backbone.get_input_embeddings().parameters():
+            p.requires_grad = True
+        log.info("FGM 开启：已解冻 word embeddings 以提供扰动梯度")
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
     log.info("arch=%s params=%.1fM trainable=%.1fM frozen_layers=%d/%d",
              arch, sum(p.numel() for p in model.parameters()) / 1e6, n_train / 1e6, frozen, total_layers)
@@ -225,6 +232,7 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
     ema = EMA(model, float(tcfg["ema_decay"])) if float(tcfg.get("ema_decay", 0)) > 0 else None
     fgm = FGM(model, float(tcfg["fgm_epsilon"])) if float(tcfg.get("fgm_epsilon", 0)) > 0 else None
     fgm_every = max(1, int(tcfg.get("fgm_every", 2)))
+    fgm_warned = False
 
     # ---- MLflow（可选）
     mlrun = None
@@ -287,8 +295,8 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
         m["ece_before"], m["ece_after"] = params.ece_before, params.ece_after
         m["temperature"], m["platt_a"], m["platt_b"] = params.temperature, params.platt_a, params.platt_b
         score = float(m.get(metric_key, m.get("auroc", 0.0)))
-        log.info("[%s] val auroc=%.4f f1=%.4f acc=%.4f tpr@fpr1=%.3f ece=%.4f→%.4f T=%.3f a=%.3f b=%.3f",
-                 tag, m["auroc"], m["f1"], m["accuracy"], m["tpr_at_fpr_1pct"],
+        log.info("[%s] val auroc=%.4f f1=%.4f macro_f1=%.4f acc=%.4f tpr@fpr1=%.3f ece=%.4f→%.4f T=%.3f a=%.3f b=%.3f",
+                 tag, m["auroc"], m["f1"], m["macro_f1"], m["accuracy"], m["tpr_at_fpr_1pct"],
                  params.ece_before, params.ece_after, params.temperature, params.platt_a, params.platt_b)
         for key, gm in m.get("by_augment", {}).items():
             log.info("    augment=%-18s n=%-6d recall=%.3f f1=%.3f", key, gm["n"], gm["recall"], gm["f1"])
@@ -333,9 +341,12 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
             grad_scaler.scale(loss / accum).backward()
 
             if fgm is not None and step % fgm_every == 0:
-                fgm.attack()
-                adv_loss, _ = forward_loss(batch)
-                grad_scaler.scale(adv_loss / accum).backward()
+                if fgm.attack() > 0:
+                    adv_loss, _ = forward_loss(batch)
+                    grad_scaler.scale(adv_loss / accum).backward()
+                elif not fgm_warned:
+                    log.warning("FGM 未找到可扰动的 embedding（%s），本次及之后跳过对抗 forward", fgm.target)
+                    fgm_warned = True
                 fgm.restore()
 
             if (step + 1) % accum == 0:
@@ -383,8 +394,8 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
         from ml.training.text.calibration import CalibrationParams, apply_calibration
         probs = apply_calibration(ev["logits"], CalibrationParams(best.temperature, best.platt_a, best.platt_b))
         best_metrics["test"] = summarize(ev, probs, threshold=best.thresholds.get("default_0_5", 0.5))
-        log.info("[test] auroc=%.4f f1=%.4f acc=%.4f tpr@fpr1=%.3f",
-                 best_metrics["test"]["auroc"], best_metrics["test"]["f1"], best_metrics["test"]["accuracy"],
+        log.info("[test] auroc=%.4f f1=%.4f macro_f1=%.4f acc=%.4f tpr@fpr1=%.3f",
+                 best_metrics["test"]["auroc"], best_metrics["test"]["f1"], best_metrics["test"]["macro_f1"], best_metrics["test"]["accuracy"],
                  best_metrics["test"]["tpr_at_fpr_1pct"])
 
     best_metrics["train_time_sec"] = round(time.time() - t0, 1)

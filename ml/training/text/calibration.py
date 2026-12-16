@@ -113,7 +113,9 @@ def auroc(scores: np.ndarray, labels: np.ndarray) -> float:
     if labels.min() == labels.max():
         return float("nan")
     fpr, tpr, _ = roc_curve(scores, labels)
-    return float(np.trapz(tpr, fpr))
+    # numpy 2.0 起 np.trapz 被移除（改名 np.trapezoid），两种版本都兼容
+    trapezoid = getattr(np, "trapezoid", None) or getattr(np, "trapz")
+    return float(trapezoid(tpr, fpr))
 
 
 def tpr_at_fpr(scores: np.ndarray, labels: np.ndarray, target_fpr: float = 0.01) -> tuple[float, float]:
@@ -155,11 +157,20 @@ def binary_metrics(probs: np.ndarray, labels: np.ndarray, threshold: float = 0.5
     precision = tp / (tp + fp) if tp + fp else 0.0
     recall = tp / (tp + fn) if tp + fn else 0.0
     f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    # human 类（label=0）作为正类时的 F1；与 AI 类 F1 平均即 Macro-F1（NLPCC 2025 Task1 官方口径）
+    p0 = tn / (tn + fn) if tn + fn else 0.0
+    r0 = tn / (tn + fp) if tn + fp else 0.0
+    f1_human = 2 * p0 * r0 / (p0 + r0) if p0 + r0 else 0.0
+    # 只对样本中实际出现的类别求平均，避免单类别子集（如按来源分组的纯 AI 组）被缺席类别的 0 拉低一半
+    present = [v for v, n in ((f1_human, tn + fp), (f1, tp + fn)) if n > 0]
+    macro_f1 = float(np.mean(present)) if present else 0.0
     return {
         "accuracy": (tp + tn) / max(len(labels), 1),
         "precision": precision,
         "recall": recall,
         "f1": f1,
+        "f1_human": f1_human,
+        "macro_f1": macro_f1,
         "fpr": fp / (fp + tn) if fp + tn else 0.0,
         "tp": tp, "fp": fp, "fn": fn, "tn": tn,
     }

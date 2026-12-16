@@ -221,8 +221,8 @@ def main() -> None:
         pred = predict(det, samples, device, args.batch_size)
         report["sets"][name] = score_set(name, pred, det, threshold, samples=samples)
         m = report["sets"][name]
-        log.info("%-16s n=%-6d auroc=%.4f f1=%.4f acc=%.4f fpr=%.3f tpr@fpr1=%.3f ece=%.4f brier=%.4f %s",
-                 name, m["n"], m["auroc"], m["f1"], m["accuracy"], m["fpr"], m["tpr_at_fpr_1pct"],
+        log.info("%-16s n=%-6d auroc=%.4f f1=%.4f macro_f1=%.4f acc=%.4f fpr=%.3f tpr@fpr1=%.3f ece=%.4f brier=%.4f %s",
+                 name, m["n"], m["auroc"], m["f1"], m["macro_f1"], m["accuracy"], m["fpr"], m["tpr_at_fpr_1pct"],
                  m["ece_after"], m["brier"],
                  " ".join(f"{k}:{_pass_label(v)}" for k, v in m["acceptance"].items()))
 

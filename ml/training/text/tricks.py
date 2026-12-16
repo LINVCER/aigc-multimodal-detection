@@ -56,13 +56,20 @@ class FGM:
         self.target = target
         self.backup: dict[str, torch.Tensor] = {}
 
-    def attack(self) -> None:
+    def attack(self) -> int:
+        """
+        沿梯度方向扰动目标 embedding。
+        @return 实际被扰动的参数个数；为 0 说明目标 embedding 被冻结或没有梯度，调用方应跳过对抗 forward
+        """
+        n_attacked = 0
         for n, p in self.model.named_parameters():
             if p.requires_grad and self.target in n and p.grad is not None:
                 self.backup[n] = p.data.clone()
                 norm = torch.norm(p.grad)
                 if norm > 0 and not torch.isnan(norm):
                     p.data.add_(self.epsilon * p.grad / norm)
+                    n_attacked += 1
+        return n_attacked
 
     def restore(self) -> None:
         for n, p in self.model.named_parameters():
