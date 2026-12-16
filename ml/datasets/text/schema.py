@@ -54,6 +54,9 @@ AUGMENTS: tuple[str, ...] = (
     "paraphrase_recursive",   # 递归对抗：mid/strong 串联改写 2~3 轮，meta.rounds 记轮数
     "polished",
     "mixcase",           # 句级人机拼接，label=1，用于 mixed evals
+    # 以下两类来自外部基准的攻击样本（DetectRL-ZH 等），只追加不改动上面的取值
+    "backtranslate",     # 回译攻击：中→英→中，模拟机翻润色，label=1
+    "homoglyph",         # 形近字扰动：<5% 字符替换为形近字，label=1
 )
 
 # 各来源 meta 必填字段，validate_dataset 按 origin 校验；meta 不进训练，只用于回溯原文与防泄漏切分

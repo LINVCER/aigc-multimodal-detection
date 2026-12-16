@@ -59,7 +59,7 @@ class LoadedDetector:
 
     @property
     def uses_surface(self) -> bool:
-        return self.arch != ARCH_CLS_ONLY
+        return self.arch != ARCH_CLS_ONLY and bool(self.hparams.get("use_surface", True))
 
 
 def build_model_from_hparams(hp: dict, local_files_only: bool = False,
@@ -80,6 +80,8 @@ def build_model_from_hparams(hp: dict, local_files_only: bool = False,
         num_sources=int(hp.get("num_sources", 0)),
         gradient_checkpointing=False,
         local_files_only=local_files_only or os.path.isdir(str(backbone)),
+        use_cnn=bool(hp.get("use_cnn", True)),
+        use_surface=bool(hp.get("use_surface", True)),
     )
 
 

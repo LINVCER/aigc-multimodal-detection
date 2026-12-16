@@ -70,13 +70,21 @@ class FusionAIGCDetector(nn.Module):
         num_sources: int = 0,
         gradient_checkpointing: bool = False,
         local_files_only: bool = False,
+        use_cnn: bool = True,
+        use_surface: bool = True,
     ) -> None:
+        """
+        @param use_cnn     fusion 下是否启用多尺度 CNN 支路（消融用；默认开，老 checkpoint 无此字段时等价于开）
+        @param use_surface fusion 下是否启用表层特征支路（同上）
+        """
         super().__init__()
         if arch not in ARCHS:
             raise ValueError(f"arch 必须是 {ARCHS}，得到 {arch!r}")
         self.arch = arch
         self.num_sources = num_sources
         self.surface_dim = surface_dim
+        self.use_cnn = arch == ARCH_FUSION and use_cnn
+        self.use_surface = arch == ARCH_FUSION and use_surface
 
         self.backbone = AutoModel.from_pretrained(
             backbone, trust_remote_code=True, local_files_only=local_files_only
@@ -86,15 +94,16 @@ class FusionAIGCDetector(nn.Module):
         hidden = self.backbone.config.hidden_size
 
         if arch == ARCH_FUSION:
-            self.cnn = MultiScaleTextCNN(hidden, cnn_kernels, cnn_filters, dropout)
+            self.cnn = MultiScaleTextCNN(hidden, cnn_kernels, cnn_filters, dropout) if self.use_cnn else None
             self.surface_mlp = nn.Sequential(
                 nn.Linear(surface_dim, surface_hidden),
                 nn.GELU(),
                 nn.Dropout(dropout),
                 nn.Linear(surface_hidden, surface_hidden),
                 nn.GELU(),
-            )
-            fused_dim = hidden + self.cnn.out_dim + surface_hidden
+            ) if self.use_surface else None
+            fused_dim = (hidden + (self.cnn.out_dim if self.cnn is not None else 0)
+                         + (surface_hidden if self.surface_mlp is not None else 0))
             self.fuse_norm = nn.LayerNorm(fused_dim)
         else:
             self.cnn = None
@@ -123,11 +132,14 @@ class FusionAIGCDetector(nn.Module):
         h_cls = hidden[:, 0, :]
         if self.arch == ARCH_CLS_ONLY:
             return h_cls
-        if surface is None:
-            surface = torch.zeros(input_ids.shape[0], self.surface_dim, device=input_ids.device, dtype=h_cls.dtype)
-        h_cnn = self.cnn(hidden, attention_mask)
-        f = self.surface_mlp(surface.to(dtype=h_cls.dtype))
-        return self.fuse_norm(torch.cat([h_cls, h_cnn, f], dim=-1))
+        parts = [h_cls]
+        if self.cnn is not None:
+            parts.append(self.cnn(hidden, attention_mask))
+        if self.surface_mlp is not None:
+            if surface is None:
+                surface = torch.zeros(input_ids.shape[0], self.surface_dim, device=input_ids.device, dtype=h_cls.dtype)
+            parts.append(self.surface_mlp(surface.to(dtype=h_cls.dtype)))
+        return self.fuse_norm(torch.cat(parts, dim=-1))
 
     def forward(
         self,
