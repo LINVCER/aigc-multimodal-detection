@@ -40,7 +40,7 @@ import torch
 
 from ml.common.run_meta import write_run_meta
 from ml.datasets.text.schema import iter_jsonl
-from ml.training.text.calibration import auroc, binary_metrics, roc_curve, tpr_at_fpr
+from ml.experiments.course_nlp.report import build_report, dump_json, youden_threshold
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s | %(message)s")
 log = logging.getLogger("zeroshot")
@@ -260,45 +260,6 @@ def oriented(rows: list[dict], field: str, sign: int, fill: float) -> np.ndarray
     return sign * raw
 
 
-def youden_threshold(scores: np.ndarray, labels: np.ndarray) -> float:
-    """
-    Youden 阈值（TPR − FPR 最大处）；分数无界，不做 [0,1] 截断
-    @param scores 越大越像 AI 的分数
-    @param labels 0/1 标签
-    @return 判 AI 的阈值（score >= 阈值 判 AI）
-    """
-    fpr, tpr, thr = roc_curve(scores, labels)
-    j = int(np.argmax(tpr - fpr))
-    if not np.isfinite(thr[j]):    # 最优点落在"全判人类"端：阈值取最大分数之上
-        return float(np.max(scores) + 1e-6)
-    return float(thr[j])
-
-
-def set_metrics(s: np.ndarray, y: np.ndarray, threshold: float, rows: list[dict]) -> dict:
-    """
-    单个评测集的指标，含按 augment 分组（attack 集看三种攻击各自的影响）
-    @param s 统一方向后的分数
-    @param y 标签
-    @param threshold val 上确定的阈值
-    @param rows scores 行（取 augment 分组）
-    @return 指标字典，字段与 eval.py 的 eval-report 对齐
-    """
-    m = binary_metrics(s, y, threshold)
-    m.update({"n": int(len(y)), "n_ai": int(y.sum()), "n_human": int(len(y) - y.sum()),
-              "auroc": auroc(s, y), "threshold": threshold})
-    for t in (0.01, 0.05):
-        m[f"tpr_at_fpr_{int(t * 100)}pct"] = tpr_at_fpr(s, y, t)[0]
-    m["by_augment"] = {}
-    for aug in sorted({r["augment"] for r in rows}):
-        idx = np.asarray([i for i, r in enumerate(rows) if r["augment"] == aug])
-        gm = binary_metrics(s[idx], y[idx], threshold)
-        gm["n"] = int(len(idx))
-        if y[idx].min() != y[idx].max():
-            gm["auroc"] = auroc(s[idx], y[idx])
-        m["by_augment"][aug] = gm
-    return m
-
-
 def cmd_eval(args: argparse.Namespace) -> None:
     """
     eval 阶段：val 定阈值 → 6 套评测集出指标，每种方法一个 eval-report.json
@@ -322,19 +283,15 @@ def cmd_eval(args: argparse.Namespace) -> None:
         fill = float(np.nanmedian(raw_val))
         s_val = oriented(val_rows, field, sign, fill)
         thr = youden_threshold(s_val, y_val)
-        report = {
-            "version": f"course-{code}", "method": field, "direction": "score 越大越像 AI（原始值乘以 %d）" % sign,
-            "observer": score_meta.get("observer"), "performer": score_meta.get("performer"),
-            "threshold_key": "youden_val", "threshold": thr, "nan_fill_raw": fill,
-            "val": set_metrics(s_val, y_val, thr, val_rows), "sets": {},
-        }
-        for name, rows in evals.items():
-            y = np.asarray([r["label"] for r in rows])
-            report["sets"][name] = set_metrics(oriented(rows, field, sign, fill), y, thr, rows)
-        dst_dir = os.path.join(args.out, code)
-        os.makedirs(dst_dir, exist_ok=True)
-        with open(os.path.join(dst_dir, "eval-report.json"), "w", encoding="utf-8", newline="\n") as f:
-            json.dump(report, f, ensure_ascii=False, indent=2, default=float)
+        sets = {name: (oriented(rows, field, sign, fill), [r["label"] for r in rows], [r["augment"] for r in rows])
+                for name, rows in evals.items()}
+        report = build_report(
+            f"course-{code}", "youden_val", thr, (s_val, y_val, [r["augment"] for r in val_rows]), sets,
+            extra={"method": field, "direction": "score 越大越像 AI（原始值乘以 %d）" % sign,
+                   "observer": score_meta.get("observer"), "performer": score_meta.get("performer"),
+                   "nan_fill_raw": fill},
+        )
+        dump_json(report, os.path.join(args.out, code, "eval-report.json"))
         log.info("%-18s thr=%.4f val_macro_f1=%.4f | %s", code, thr, report["val"]["macro_f1"],
                  " ".join(f"{k}:F1={v['macro_f1']:.4f}/AUC={v['auroc']:.4f}" for k, v in report["sets"].items()))
     write_run_meta(args.out, {"stage": "zeroshot-eval", "methods": list(METHODS)}, filename="run-meta.eval.json")

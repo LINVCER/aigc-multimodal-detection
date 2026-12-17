@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# NLP 课程实验（DetectRL-ZH）一键脚本：数据 → 训练 → 评测 → 零样本基线 → 打包
+# NLP 课程实验（DetectRL-ZH）一键脚本：数据 → 训练 → 评测 → 传统 / 零样本基线 → 汇总 → 打包
 # ⚠️ DetectRL 为研究用许可，产出 checkpoint 不登记 VERSIONS.md、不部署；实验规范见 docs/reports/course-nlp/实验规范.md
 # 前置：setup_env.sh 已执行（或已有含 torch / transformers 的环境）
 # 用法:
@@ -9,7 +9,9 @@
 #   bash training/scripts/course_nlp.sh eval  c3-fusion [43]  # 在 6 套评测集上评估（0.5 阈值 + val Youden 阈值各一份）
 #   bash training/scripts/course_nlp.sh seeds                 # 关键对比（c1 / c3）补跑种子 43、44
 #   bash training/scripts/course_nlp.sh zeroshot              # z 系列零样本基线：打分（val / 评测集 / train）+ 评估
-#   bash training/scripts/course_nlp.sh all                   # data → c1–c6 → seeds → zeroshot → pack
+#   bash training/scripts/course_nlp.sh baselines             # b 系列传统基线（TF-IDF + LR / SVM、文体特征 + LR，CPU 即可）
+#   bash training/scripts/course_nlp.sh aggregate             # 汇总全部结果为 results.md
+#   bash training/scripts/course_nlp.sh all                   # data → c1–c6 → baselines → seeds → zeroshot → aggregate → pack
 #   bash training/scripts/course_nlp.sh pack                  # 打包指标 / 日志 / 运行信息 / 零样本分数，不含权重
 # 实验名：c1-cls-plain / c2-cls / c3-fusion / c4-no-cnn / c5-no-surface / c6-fusion-mtl
 # 环境变量：ZS_OBSERVER / ZS_PERFORMER（零样本模型，默认 Qwen2.5-1.5B / -Instruct）、ZS_BATCH（默认 8）
@@ -95,6 +97,16 @@ step_zeroshot() {
   python -m ml.experiments.course_nlp.zeroshot eval --out "${ZS_DIR}" 2>&1 | tee "${CKPT_DIR}/zeroshot.eval.log"
 }
 
+step_baselines() {
+  echo "=== [baselines] b1–b3 ==="
+  python -m ml.experiments.course_nlp.baselines --config "${CFG_DIR}/course-c3-fusion.yaml"     --evalset-dir "${DATA_DIR}/evalsets" --out "${CKPT_DIR}" 2>&1 | tee "${CKPT_DIR}/baselines.log"
+}
+
+step_aggregate() {
+  # 远程先在产物目录生成一份，随 pack 回传；正式的 docs/reports/course-nlp/results.md 在本地由回传包生成
+  python -m ml.experiments.course_nlp.aggregate --root "${CKPT_DIR}" --out "${CKPT_DIR}/results.md"
+}
+
 step_pack() {
   local out list
   out="${CKPT_DIR}/course-results-$(date +%Y%m%d-%H%M).tar.gz"
@@ -102,7 +114,7 @@ step_pack() {
   # 只打包指标、配置快照、运行信息、日志和零样本分数（分数文件不含原文，只有文本指纹），不含权重
   (cd "${CKPT_DIR}" && find . -maxdepth 3 -type f \( -name metrics.json -o -name 'eval-report*.json' \
     -o -name config.snapshot.yaml -o -name 'run-meta*.json' -o -name '*.log' \
-    -o -path './zeroshot/scores/*.jsonl' \) | sort) > "${list}"
+    -o -path './zeroshot/scores/*.jsonl' -o -path ./results.md \) | sort) > "${list}"
   tar -czf "${out}" -C "${CKPT_DIR}" -T "${list}"
   echo "打包完成：${out}（$(wc -l < "${list}") 个文件）"
   rm -f "${list}"
@@ -116,8 +128,10 @@ case "${1:-}" in
   eval)     step_eval "${2:?需要实验名}" "${3:-}" ;;
   seeds)    step_seeds ;;
   zeroshot) step_zeroshot ;;
+  baselines) step_baselines ;;
+  aggregate) step_aggregate ;;
   all)      step_data; for e in "${EXPS[@]}"; do step_train "$e"; step_eval "$e"; done
-            step_seeds; step_zeroshot; step_pack ;;
+            step_baselines; step_seeds; step_zeroshot; step_aggregate; step_pack ;;
   pack)     step_pack ;;
-  *)        sed -n '2,15p' "$0"; exit 1 ;;
+  *)        sed -n '2,17p' "$0"; exit 1 ;;
 esac

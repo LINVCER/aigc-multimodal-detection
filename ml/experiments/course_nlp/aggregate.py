@@ -1,0 +1,347 @@
+"""
+结果汇总：从各实验的 eval-report / run-meta 生成 docs/reports/course-nlp/results.md（实验规范 §6：结果表不手抄）
+================================================================================================
+
+输入目录可以是远程的 ml/checkpoints/text/course，也可以是 course_nlp.sh pack 回传包解压后的目录。
+自动发现：<root>/<run>/eval-report.json 与 <root>/zeroshot/<z编号>/eval-report.json；
+run 目录名形如 c3-fusion 或 c3-fusion-s43（-s 后为种子）。
+
+生成内容：
+1. 主结果：全测试集 Macro-F1（官方口径，6 套评测集混淆矩阵相加）+ 各评测集 Macro-F1
+2. 各评测集 AUROC（不依赖阈值）
+3. Youden 阈值下的 Macro-F1（c / f / b；z 系列主结果即 Youden）
+4. 攻击细分：三种攻击下 AI 的召回，以及人类样本的 FPR
+5. 显著性判定：多种子实验相对 c1 的差值，按实验规范 §4 判"提升 / 持平 / 下降"
+6. 运行信息：commit、GPU、显存峰值、耗时
+
+用法::
+
+    python -m ml.experiments.course_nlp.aggregate --root ml/checkpoints/text/course \\
+        --out docs/reports/course-nlp/results.md
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import math
+import os
+import re
+import time
+from collections import defaultdict
+
+import numpy as np
+
+SETS = ("normal", "attack", "len64", "len128", "len256", "len512")
+ATTACKS = ("mixcase", "backtranslate", "homoglyph")
+PREFIX_ORDER = {"c": 0, "f": 1, "b": 2, "z": 3}
+BASELINE = "c1-cls-plain"
+DEFAULT_SEED = 42
+MIN_DELTA = 0.005          # 实验规范 §4：Macro-F1 差值至少 0.005 才可能算提升
+SEEDED_PREFIXES = ("c", "f")   # 有训练随机性、需要多种子的系列；b / z 是确定性的
+_RUN_RE = re.compile(r"^(?P<code>.+?)(?:-s(?P<seed>\d+))?$")
+
+
+# ---------------------------------------------------------------------------
+# 读取
+# ---------------------------------------------------------------------------
+
+def _load(path: str) -> dict | None:
+    """
+    读 JSON，不存在时返回 None
+    @param path 文件路径
+    @return 字典或 None
+    """
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def discover_runs(root: str) -> list[dict]:
+    """
+    发现所有含 eval-report.json 的实验目录
+    @param root 产物根目录
+    @return [{name, code, seed, main, youden, meta}]，main 为主结果报告
+    """
+    dirs = sorted(glob.glob(os.path.join(root, "*", "eval-report.json")) +
+                  glob.glob(os.path.join(root, "zeroshot", "*", "eval-report.json")))
+    runs = []
+    for rep_path in dirs:
+        d = os.path.dirname(rep_path)
+        name = os.path.basename(d)
+        m = _RUN_RE.match(name)
+        code = m.group("code")
+        if code[:1] not in PREFIX_ORDER:
+            continue
+        meta = _load(os.path.join(d, "run-meta.json")) or _load(os.path.join(os.path.dirname(d), "run-meta.score.json")) or {}
+        if m.group("seed"):
+            seed = int(m.group("seed"))
+        elif code[:1] in SEEDED_PREFIXES:
+            seed = int(meta.get("seed", DEFAULT_SEED))
+        else:
+            seed = None
+        main = _load(rep_path)
+        # z 系列的主结果本身就是 val Youden 阈值，没有单独的 youden 报告
+        youden = _load(os.path.join(d, "eval-report.youden.json"))
+        runs.append({"name": name, "code": code, "seed": seed, "main": main, "youden": youden, "meta": meta})
+    return runs
+
+
+def code_sort_key(code: str) -> tuple:
+    """
+    实验编号排序：c → f → b → z，同前缀按数字
+    @param code 编号，如 c3-fusion
+    @return 排序键
+    """
+    num = re.match(r"^[a-z](\d+)", code)
+    return PREFIX_ORDER.get(code[:1], 9), int(num.group(1)) if num else 0, code
+
+
+# ---------------------------------------------------------------------------
+# 指标
+# ---------------------------------------------------------------------------
+
+def macro_f1_from_counts(tp: int, fp: int, fn: int, tn: int) -> float:
+    """
+    由混淆矩阵计算 Macro-F1（AI 类 F1 与人类类 F1 的平均）
+    @param tp AI 判 AI
+    @param fp 人类判 AI
+    @param fn AI 判人类
+    @param tn 人类判人类
+    @return Macro-F1
+    """
+    def f1(a: int, b: int, c: int) -> float:
+        return 2 * a / (2 * a + b + c) if a else 0.0
+    return (f1(tp, fp, fn) + f1(tn, fn, fp)) / 2
+
+
+def overall_macro_f1(report: dict) -> float:
+    """
+    全测试集 Macro-F1（官方口径）：6 套评测集同一阈值，混淆矩阵直接相加
+    @param report eval-report
+    @return Macro-F1；缺评测集时 NaN
+    """
+    sets = report.get("sets", {})
+    if not all(s in sets for s in SETS):
+        return float("nan")
+    tot = {k: sum(int(sets[s][k]) for s in SETS) for k in ("tp", "fp", "fn", "tn")}
+    return macro_f1_from_counts(**tot)
+
+
+def mean_std(values: list[float]) -> tuple[float, float, int]:
+    """
+    均值与样本标准差（ddof=1），忽略 NaN
+    @param values 各种子的取值
+    @return (均值, 标准差, 有效个数)；只有 1 个值时标准差为 NaN
+    """
+    v = np.asarray([x for x in values if x is not None and not math.isnan(x)], dtype=np.float64)
+    if len(v) == 0:
+        return float("nan"), float("nan"), 0
+    return float(v.mean()), float(v.std(ddof=1)) if len(v) > 1 else float("nan"), len(v)
+
+
+def fmt(values: list[float], seeded: bool) -> str:
+    """
+    格式化一格：多种子写 均值 ± 标准差；需要多种子却只有 1 个的加 †
+    @param values 各种子的取值
+    @param seeded 该系列是否需要多种子
+    @return 表格单元格文本
+    """
+    m, s, n = mean_std(values)
+    if n == 0:
+        return "—"
+    if n > 1:
+        return f"{m:.4f} ± {s:.4f}"
+    return f"{m:.4f}†" if seeded else f"{m:.4f}"
+
+
+def collect(runs: list[dict], report_key: str, getter) -> dict[str, list[float]]:
+    """
+    按编号收集某个指标在各种子上的取值
+    @param runs discover_runs 的结果
+    @param report_key main / youden
+    @param getter 从报告取值的函数，取不到返回 None
+    @return {编号: [取值...]}
+    """
+    out: dict[str, list[float]] = defaultdict(list)
+    for r in runs:
+        rep = r[report_key]
+        if rep is None:
+            continue
+        try:
+            v = getter(rep)
+        except (KeyError, TypeError):
+            v = None
+        if v is not None:
+            out[r["code"]].append(float(v))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 表格
+# ---------------------------------------------------------------------------
+
+def md_table(header: list[str], rows: list[list[str]]) -> str:
+    """
+    生成 markdown 表格
+    @param header 表头
+    @param rows 行
+    @return 表格文本
+    """
+    lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    lines += ["| " + " | ".join(r) + " |" for r in rows]
+    return "\n".join(lines)
+
+
+def metric_table(runs: list[dict], codes: list[str], report_key: str, metric: str, with_overall: bool) -> str:
+    """
+    各编号 × 各评测集的指标表
+    @param runs 实验列表
+    @param codes 有序编号
+    @param report_key main / youden
+    @param metric 指标名（macro_f1 / auroc）
+    @param with_overall 是否加全测试集 Macro-F1 列
+    @return 表格文本
+    """
+    seeds = {c: sorted({r["seed"] for r in runs if r["code"] == c and r[report_key] is not None and r["seed"] is not None})
+             for c in codes}
+    header = ["编号", "种子"] + (["全测试集"] if with_overall else []) + list(SETS)
+    cols = []
+    if with_overall:
+        cols.append(collect(runs, report_key, overall_macro_f1))
+    for s in SETS:
+        cols.append(collect(runs, report_key, lambda rep, s=s: rep["sets"][s][metric]))
+    rows = []
+    for c in codes:
+        if not any(c in col for col in cols):
+            continue
+        seeded = c[:1] in SEEDED_PREFIXES
+        rows.append([c, ",".join(map(str, seeds[c])) or "—"] + [fmt(col.get(c, []), seeded) for col in cols])
+    return md_table(header, rows) if rows else "（暂无结果）"
+
+
+def attack_table(runs: list[dict], codes: list[str]) -> str:
+    """
+    攻击细分：attack 集上三种攻击的 AI 召回，以及人类样本 FPR（主结果阈值）
+    @param runs 实验列表
+    @param codes 有序编号
+    @return 表格文本
+    """
+    cols = [collect(runs, "main", lambda rep, a=a: rep["sets"]["attack"]["by_augment"][a]["recall"]) for a in ATTACKS]
+    cols.append(collect(runs, "main", lambda rep: rep["sets"]["attack"]["by_augment"]["none"]["fpr"]))
+    cols.append(collect(runs, "main", lambda rep: rep["sets"]["normal"]["recall"]))
+    rows = [[c] + [fmt(col.get(c, []), c[:1] in SEEDED_PREFIXES) for col in cols]
+            for c in codes if any(c in col for col in cols)]
+    return md_table(["编号"] + [f"{a} 召回" for a in ATTACKS] + ["人类 FPR", "对照：normal 召回"], rows) \
+        if rows else "（暂无结果）"
+
+
+def significance_table(runs: list[dict], codes: list[str]) -> str:
+    """
+    实验规范 §4：多种子实验相对 c1 的判定。差值绝对值大于两组标准差的较大者且不小于 0.005 才算提升 / 下降
+    @param runs 实验列表
+    @param codes 有序编号
+    @return 表格文本
+    """
+    metrics = {"全测试集": collect(runs, "main", overall_macro_f1),
+               "normal": collect(runs, "main", lambda rep: rep["sets"]["normal"]["macro_f1"]),
+               "attack": collect(runs, "main", lambda rep: rep["sets"]["attack"]["macro_f1"])}
+    base = {k: mean_std(v.get(BASELINE, [])) for k, v in metrics.items()}
+    if base["全测试集"][2] < 2:
+        return f"（{BASELINE} 不足 2 个种子，暂不判定）"
+    rows = []
+    for c in codes:
+        if c == BASELINE or c[:1] not in SEEDED_PREFIXES:
+            continue
+        row = [c]
+        for k, col in metrics.items():
+            m, s, n = mean_std(col.get(c, []))
+            bm, bs, _ = base[k]
+            if n < 2:
+                row.append("单种子，不判定")
+                continue
+            delta, bar = m - bm, max(s, bs)
+            verdict = "持平"
+            if abs(delta) > bar and abs(delta) >= MIN_DELTA:
+                verdict = "提升" if delta > 0 else "下降"
+            row.append(f"{delta:+.4f}（阈 {bar:.4f}）{verdict}")
+        rows.append(row)
+    return md_table(["编号（对比 " + BASELINE + "）"] + list(metrics), rows) if rows else "（暂无多种子实验）"
+
+
+def runinfo_table(runs: list[dict]) -> str:
+    """
+    运行信息表
+    @param runs 实验列表
+    @return 表格文本
+    """
+    rows = []
+    for r in sorted(runs, key=lambda r: (code_sort_key(r["code"]), r["seed"] or 0)):
+        mt = r["meta"]
+        sec = mt.get("train_time_sec") or mt.get("score_time_sec")
+        rows.append([
+            r["name"], str(r["seed"] if r["seed"] is not None else "—"),
+            (mt.get("git_commit") or "—")[:7] + (" ⚠️有未提交改动" if mt.get("git_dirty") else ""),
+            mt.get("gpu") or "CPU", f"{mt['gpu_peak_mem_gb']} GB" if mt.get("gpu_peak_mem_gb") is not None else "—",
+            f"{sec / 60:.1f} min" if sec else "—",
+        ])
+    return md_table(["运行", "种子", "commit", "GPU", "显存峰值", "耗时"], rows) if rows else "（暂无）"
+
+
+def render(root: str) -> str:
+    """
+    生成完整 results.md 文本
+    @param root 产物根目录
+    @return markdown 文本
+    """
+    runs = discover_runs(root)
+    if not runs:
+        raise SystemExit(f"{root} 下没有找到任何 eval-report.json")
+    codes = sorted({r["code"] for r in runs}, key=code_sort_key)
+    dirty = [r["name"] for r in runs if r["meta"].get("git_dirty")]
+    parts = [
+        "# 课程实验结果汇总（DetectRL-ZH）",
+        "",
+        f"> 由 `ml/experiments/course_nlp/aggregate.py` 自动生成，**请勿手改**。生成时间 {time.strftime('%Y-%m-%d %H:%M')}，"
+        f"共 {len(runs)} 次运行、{len(codes)} 个编号。",
+        "> 记法：多种子写\"均值 ± 标准差\"；† 表示需要多种子但只跑了 1 个，不能据此下\"优于\"结论（实验规范 §4）。",
+        "> 阈值：c / f 系列为校准后 0.5，b 系列为默认决策边界（LR 0.5 / SVM 0），z 系列为 val 上的 Youden 阈值（实验规范 §2.3）。",
+        "> 官方排行榜（全测试集 Macro-F1）：第一 0.9904，第二 0.9571，第三 0.9445。",
+    ]
+    if dirty:
+        parts.append(f"> ⚠️ 以下运行有未提交改动，需在备注中写明，否则不计入报告：{', '.join(dirty)}")
+    parts += [
+        "", "## 1. 主结果：Macro-F1", "",
+        "\"全测试集\"为 6 套评测集混淆矩阵相加后的 Macro-F1，与官方榜单口径一致。", "",
+        metric_table(runs, codes, "main", "macro_f1", with_overall=True),
+        "", "## 2. AUROC（不依赖阈值）", "",
+        metric_table(runs, codes, "main", "auroc", with_overall=False),
+        "", "## 3. Youden 阈值下的 Macro-F1（补充）", "",
+        "阈值在 val 上取 Youden 点，用于对照 val（AI 约 61%）与测试集（1:1）的先验差异。z 系列主结果已是 Youden，见第 1 节。", "",
+        metric_table(runs, [c for c in codes if not c.startswith("z")], "youden", "macro_f1", with_overall=True),
+        "", "## 4. 攻击细分（attack 集，主结果阈值）", "",
+        attack_table(runs, codes),
+        "", f"## 5. 显著性判定（相对 {BASELINE}，实验规范 §4）", "",
+        significance_table(runs, codes),
+        "", "## 6. 运行信息", "",
+        runinfo_table(runs), "",
+    ]
+    return "\n".join(parts)
+
+
+def main() -> None:
+    """命令行入口"""
+    p = argparse.ArgumentParser(description="汇总课程实验结果为 results.md")
+    p.add_argument("--root", default="ml/checkpoints/text/course", help="产物根目录或 pack 解压目录")
+    p.add_argument("--out", default="docs/reports/course-nlp/results.md")
+    args = p.parse_args()
+    text = render(args.root)
+    os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+    with open(args.out, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    print(f"已写入 {args.out}")
+
+
+if __name__ == "__main__":
+    main()
