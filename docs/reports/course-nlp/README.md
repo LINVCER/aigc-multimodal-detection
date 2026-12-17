@@ -55,7 +55,7 @@
 git fetch && git checkout course/nlp-detectrl
 bash training/scripts/course_nlp.sh data     # clone NLPCC-2025-Task1 并转换数据
 bash training/scripts/course_nlp.sh smoke    # 200 条 dry-run + 零样本各 16 条，验证环境、模型下载和显存
-bash training/scripts/course_nlp.sh all      # data → c1–c6 → c1/c3 补种子 43、44 → 零样本 → 打包
+bash training/scripts/course_nlp.sh all      # data → c1–c6 → 传统基线 → c1/c3 补种子 → 零样本 → 汇总 → 打包
 ```
 
 `all` 依次执行以下内容：
@@ -63,8 +63,10 @@ bash training/scripts/course_nlp.sh all      # data → c1–c6 → c1/c3 补种
 | 阶段 | 内容 | 次数 |
 |---|---|---|
 | c1–c6 | 每组训练一次，按 0.5 阈值和 val Youden 阈值各评测一次 | 6 次训练 |
+| baselines | b1 TF-IDF + LR、b2 TF-IDF + 线性 SVM、b3 文体特征 + LR，只用 CPU | 约 5 分钟 |
 | seeds | c1、c3 用种子 43、44 重跑（实验规范 §4） | 4 次训练 |
 | zeroshot | Qwen2.5-1.5B（observer）和 Qwen2.5-1.5B-Instruct（performer）对 val、6 套评测集、train 打分，再在 val 上定阈值，最后评测 | 约 4.6 万条文本 |
+| aggregate | 汇总为 `results.md`，随包回传 | 秒级 |
 
 也可以单独执行：
 
@@ -74,6 +76,8 @@ bash training/scripts/course_nlp.sh train c3-fusion 43     # 指定种子，产�
 bash training/scripts/course_nlp.sh eval  c3-fusion 43
 bash training/scripts/course_nlp.sh seeds
 bash training/scripts/course_nlp.sh zeroshot               # 可设 ZS_BATCH（默认 8）、ZS_OBSERVER、ZS_PERFORMER
+bash training/scripts/course_nlp.sh baselines
+bash training/scripts/course_nlp.sh aggregate
 bash training/scripts/course_nlp.sh pack
 ```
 
@@ -109,7 +113,26 @@ bash training/scripts/course_nlp.sh pack
 - `<exp>.train.log`、`<exp>.eval.log`、`<exp>.eval-youden.log`
 - `zeroshot.score.log`、`zeroshot.eval.log`
 
-`pack` 打包指标、配置快照、运行信息、日志和零样本分数，**不含权重**。产物为 `course-results-<时间>.tar.gz`，回传它即可。
+b 系列产出写在 `ml/checkpoints/text/course/b*/`，文件与 c 系列相同，只是没有权重；`metrics.json` 额外记录 C 网格搜索的结果。
+
+`pack` 打包指标、配置快照、运行信息、日志、零样本分数和 `results.md`，**不含权重**。产物为 `course-results-<时间>.tar.gz`，回传它即可。
+
+### 本地生成正式结果表
+
+回传包解压后，在本地执行：
+
+```bash
+python -m ml.experiments.course_nlp.aggregate --root <解压目录> --out docs/reports/course-nlp/results.md
+```
+
+`results.md` 的内容：
+
+- 全测试集 Macro-F1（6 套评测集的混淆矩阵相加，与官方榜单口径一致）
+- 各评测集的 Macro-F1 和 AUROC
+- Youden 阈值下的结果
+- 攻击细分
+- 按实验规范 §4 做的显著性判定
+- 运行信息
 
 ## 5. 为课程实验修复的训练链路问题
 
@@ -140,10 +163,15 @@ bash training/scripts/course_nlp.sh pack
 
 ## 7. 后续计划
 
-1. **已完成**：多种子重复实验、Youden 阈值评测、运行信息记录、零样本基线（z1–z4：Log-Likelihood、Log-Rank、Fast-DetectGPT、Binoculars）。
-2. **传统基线**：TF-IDF（字 1–3gram）+ LR / SVM、文体特征 + LR，代码放在 `ml/experiments/course_nlp/`，在本地 CPU 上跑。
-3. **结果汇总脚本**：从各组评测报告和 `run-meta.json` 生成 `results.md`，多种子取均值和标准差。
-4. **创新点**：把零样本分数作为融合模型的第四路输入（f 系列），并做消融。
-5. **分析与报告**：
+1. **已完成**：
+   - 多种子重复实验
+   - Youden 阈值评测
+   - 运行信息记录
+   - 零样本基线 z1–z4
+   - 传统基线 b1–b3
+   - 结果汇总脚本
+2. **本地预跑的发现**：TF-IDF 基线在跨域测试集上 AUROC 很高，normal 集约 0.98，但默认阈值下 AI 召回很低，64 字档仅约 2%，人类误判却接近 0。这说明问题出在阈值随领域和长度发生了偏移，而不是两类文本分不开。可以作为报告"问题与挑战"一节的素材。
+3. **创新点**：把零样本分数作为融合模型的第四路输入（f 系列），并做消融。
+4. **分析与报告**：
    - 图表：主结果表、长度曲线、攻击细分、混淆矩阵、token 概率热力图、特征分布
    - 课程报告按模板写 3000–5000 字，放在本目录
