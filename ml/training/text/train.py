@@ -28,6 +28,7 @@ import logging
 import math
 import os
 import shutil
+import sys
 import time
 from collections import defaultdict
 
@@ -55,6 +56,20 @@ from ml.training.text.tricks import EMA, FGM, build_param_groups, set_seed
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s | %(message)s")
 log = logging.getLogger("train")
+
+# 日志实时落盘：logging 每条记录自带 flush，这里再把 stdout 切成行缓冲，
+# 保证 `... | tee train.log` 或 `> train.log` 时能看到逐行进度而不是等进程结束才出现
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except (AttributeError, ValueError):   # 非常规流（被包装过的 sys.stdout）
+    pass
+
+
+def _peak_mem_gb() -> float:
+    """当前进程的显存峰值（GB）；CPU 或 CUDA 未初始化时为 0"""
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        return torch.cuda.max_memory_allocated() / 1024 ** 3
+    return 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -188,9 +203,11 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
     log.info("sampled train=%d val=%d", len(train_samples), len(val_raw))
     _log_distribution(train_samples)
 
+    local_only = bool(mcfg.get("local_files_only")) or os.path.isdir(mcfg["backbone"])
+    # 先打一行再加载：模型/分词器要从 Hub 拉权重时，这里卡住能一眼看出来
+    log.info("loading tokenizer: %s (local_files_only=%s)", mcfg["backbone"], local_only)
     tokenizer = AutoTokenizer.from_pretrained(
-        mcfg["backbone"], trust_remote_code=True,
-        local_files_only=bool(mcfg.get("local_files_only")) or os.path.isdir(mcfg["backbone"]),
+        mcfg["backbone"], trust_remote_code=True, local_files_only=local_only,
     )
     scaler = fit_surface_scaler(train_samples, seed=sample_seed) if use_surface else SurfaceScaler()
 
@@ -211,13 +228,14 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
                             pin_memory=device.type == "cuda", collate_fn=collate)
 
     # ---- 模型
+    log.info("building model: %s arch=%s（加载权重中）", mcfg["backbone"], arch)
     model = FusionAIGCDetector(
         backbone=mcfg["backbone"], arch=arch,
         classifier_hidden=int(mcfg.get("classifier_hidden", 256)), dropout=float(mcfg.get("dropout", 0.1)),
         cnn_kernels=tuple(mcfg.get("cnn_kernels", (2, 3, 5))), cnn_filters=int(mcfg.get("cnn_filters", 128)),
         surface_dim=SURFACE_DIM, surface_hidden=int(mcfg.get("surface_hidden", 64)),
         num_sources=num_sources, gradient_checkpointing=bool(mcfg.get("gradient_checkpointing")),
-        local_files_only=bool(mcfg.get("local_files_only")) or os.path.isdir(mcfg["backbone"]),
+        local_files_only=local_only,
         use_cnn=use_cnn, use_surface=use_surface,
     ).to(device)
     frozen, total_layers = freeze_backbone_except_last(model, int(tcfg.get("unfreeze_layers", 8)))
@@ -244,6 +262,17 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
     scheduler = get_cosine_schedule_with_warmup(
         optimizer, int(total_steps * float(tcfg.get("warmup_ratio", 0.1))), total_steps
     )
+    # 进度日志节流：每 log_every 步或每 log_interval_sec 秒打一条（只影响打印频率，不影响训练口径）
+    log_every = max(1, int(tcfg.get("log_every_steps", 50)))
+    log_interval_sec = float(tcfg.get("log_interval_sec", 30))
+    steps_per_epoch = len(train_loader)
+    # dry-run 每个 epoch 只走 3 个微批，计划量按实际会跑的量算，进度百分比才有意义
+    micro_per_epoch = min(steps_per_epoch, 3) if dry_run else steps_per_epoch
+    planned_micro = max(1, micro_per_epoch * epochs)
+    planned_opt_steps = max(1, planned_micro // accum)
+    log.info("train plan: epochs=%d 微批/epoch=%d 微批/优化步=%d 计划微批=%d 计划优化步=%d 调度总步=%d%s",
+             epochs, steps_per_epoch, accum, planned_micro, planned_opt_steps, total_steps,
+             "（dry-run：每 epoch 只跑 3 个微批）" if dry_run else "")
     grad_scaler = torch.cuda.amp.GradScaler(enabled=(device.type == "cuda" and precision == "fp16"))
 
     criterion = build_main_criterion(tcfg.get("loss", "focal"), focal_gamma=float(tcfg.get("focal_gamma", 2.0)),
@@ -369,6 +398,7 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
     # ---- 训练循环
     model.train()
     stop = False
+    micro_done, last_log = 0, time.time()
     for epoch in range(epochs):
         run_loss, run_correct, run_n = 0.0, 0, 0
         optimizer.zero_grad(set_to_none=True)
@@ -404,10 +434,16 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
             run_loss += float(loss.item())
             run_correct += int((logits.argmax(-1).cpu() == batch["label"]).sum())
             run_n += len(batch["label"])
-            if step % 50 == 0:
-                log.info("ep %d step %d/%d loss=%.4f acc=%.3f lr=%.2e elapsed=%.0fs",
-                         epoch + 1, step, len(train_loader), run_loss / (step + 1), run_correct / max(run_n, 1),
-                         scheduler.get_last_lr()[0], time.time() - t0)
+            micro_done += 1
+            now = time.time()
+            # 固定间隔（步数或秒数）打印，最后一批也打一条，便于确认进度到底停在哪
+            if step % log_every == 0 or (now - last_log) >= log_interval_sec or step + 1 == steps_per_epoch:
+                log.info("ep %d/%d step %d/%d (%.1f%%) loss=%.4f acc=%.3f lr=%.2e speed=%.1f samples/s "
+                         "elapsed=%.0fs peak_mem=%.2fGB",
+                         epoch + 1, epochs, step + 1, steps_per_epoch, 100.0 * micro_done / planned_micro,
+                         run_loss / (step + 1), run_correct / max(run_n, 1), scheduler.get_last_lr()[0],
+                         run_n / max(now - t0, 1e-6), now - t0, _peak_mem_gb())
+                last_log = now
             if dry_run and step >= 2:
                 break
         if stop:
@@ -417,6 +453,10 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
         if bad_epochs >= patience:
             log.info("early stop after epoch %d (patience=%d)", epoch + 1, patience)
             break
+
+    log.info("训练结束：微批 %d/%d（%.1f%%）优化步=%d/%d 总耗时=%.1fs peak_mem=%.2fGB",
+             micro_done, planned_micro, 100.0 * micro_done / planned_micro,
+             global_step, planned_opt_steps, time.time() - t0, _peak_mem_gb())
 
     # ---- test（可选）
     test_path = dcfg.get("test_jsonl")

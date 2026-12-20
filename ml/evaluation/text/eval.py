@@ -23,6 +23,7 @@ import glob
 import json
 import logging
 import os
+import time
 from collections import defaultdict
 
 import numpy as np
@@ -38,6 +39,17 @@ from ml.training.text.data import TextAIGCDataset, build_collate, load_jsonl
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s | %(message)s")
 log = logging.getLogger("eval")
+
+# 进度日志节流：每 N 批或每 M 秒打一条（只影响打印频率）
+LOG_EVERY_BATCHES = 20
+LOG_INTERVAL_SEC = 30.0
+
+
+def _peak_mem_gb() -> float:
+    """当前进程的显存峰值（GB）；CPU 或 CUDA 未初始化时为 0"""
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        return torch.cuda.max_memory_allocated() / 1024 ** 3
+    return 0.0
 
 # Phase 1 验收线；未达标的项在报告里标 FAIL
 ACCEPTANCE = {
@@ -60,13 +72,17 @@ LOWER_IS_BETTER = ("ece", "fpr", "brier")
 
 
 @torch.no_grad()
-def predict(det, samples, device: torch.device, batch_size: int = 32, num_workers: int = 2) -> dict:
+def predict(det, samples, device: torch.device, batch_size: int = 32, num_workers: int = 2,
+            tag: str = "-") -> dict:
     ds = TextAIGCDataset(samples, det.tokenizer, det.max_length, det.scaler, det.uses_surface, augment_prob=0.0)
     loader = DataLoader(ds, batch_size=batch_size, collate_fn=build_collate(det.tokenizer.pad_token_id or 0),
                         num_workers=num_workers)
     logits, labels, src_pred, meta = [], [], [], defaultdict(list)
     det.model.eval()
-    for b in loader:
+    total = len(loader)
+    t0 = last_log = time.time()
+    seen = 0
+    for i, b in enumerate(loader):
         ids, mask = b["input_ids"].to(device), b["attention_mask"].to(device)
         surf = b["surface"].to(device) if det.uses_surface else None
         out = det.model(ids, mask, surf, return_source=True)
@@ -78,6 +94,15 @@ def predict(det, samples, device: torch.device, batch_size: int = 32, num_worker
         meta["scenario"].extend(b["scenario"])
         meta["augment"].extend(b["augment"])
         meta["source_id"].extend(b["source_id"].numpy().tolist())
+        seen += len(b["label"])
+        now = time.time()
+        if i % LOG_EVERY_BATCHES == 0 or (now - last_log) >= LOG_INTERVAL_SEC or i + 1 == total:
+            log.info("[%s] batch %d/%d (%.1f%%) speed=%.1f samples/s elapsed=%.0fs peak_mem=%.2fGB",
+                     tag, i + 1, total, 100.0 * (i + 1) / max(total, 1), seen / max(now - t0, 1e-6),
+                     now - t0, _peak_mem_gb())
+            last_log = now
+    log.info("[%s] 预测完成：%d 批 %d 条，耗时 %.1fs peak_mem=%.2fGB",
+             tag, total, seen, time.time() - t0, _peak_mem_gb())
     return {
         "logits": np.concatenate(logits), "labels": np.concatenate(labels),
         "source_pred": np.concatenate(src_pred) if src_pred else None, **{k: v for k, v in meta.items()},
@@ -205,6 +230,7 @@ def main() -> None:
         raise SystemExit("没有评测集：给 --evalset-dir 或 --set name=path")
 
     device = torch.device(args.device)
+    log.info("加载 checkpoint：%s", args.checkpoint)
     det = load_detector_from_checkpoint(args.checkpoint, device=device, base_model_override=args.base_model)
     threshold = float(det.thresholds.get(args.threshold_key, 0.5))
     log.info("checkpoint=%s arch=%s legacy=%s T=%.3f a=%.3f b=%.3f threshold[%s]=%.3f",
@@ -213,12 +239,16 @@ def main() -> None:
 
     report = {"checkpoint": args.checkpoint, "version": det.hparams.get("version"), "arch": det.arch,
               "threshold_key": args.threshold_key, "threshold": threshold, "sets": {}}
+    t_run = time.time()
+    log.info("评测计划：%d 套评测集，batch_size=%d，阈值键=%s", len(sets), args.batch_size, args.threshold_key)
     for name, path in sets.items():
         samples = load_jsonl(path, min_chars=0)
         if not samples:
             log.warning("%s 为空，跳过", path)
             continue
-        pred = predict(det, samples, device, args.batch_size)
+        log.info("[%s] 开始：%d 条 → %d 批", name, len(samples),
+                 (len(samples) + args.batch_size - 1) // args.batch_size)
+        pred = predict(det, samples, device, args.batch_size, tag=name)
         report["sets"][name] = score_set(name, pred, det, threshold, samples=samples)
         m = report["sets"][name]
         log.info("%-16s n=%-6d auroc=%.4f f1=%.4f macro_f1=%.4f acc=%.4f fpr=%.3f tpr@fpr1=%.3f ece=%.4f brier=%.4f %s",
@@ -229,6 +259,7 @@ def main() -> None:
     out = args.out or os.path.join(os.path.dirname(args.checkpoint) or ".", "eval-report.json")
     with open(out, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2, default=float)
+    log.info("全部完成：%d 套评测集，总耗时 %.1fs", len(report["sets"]), time.time() - t_run)
     log.info("report -> %s", out)
 
 

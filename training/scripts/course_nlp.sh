@@ -19,11 +19,14 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."          # 仓库根，以便 python -m ml.xxx
 export PYTHONPATH="${PYTHONPATH:-}:$(pwd)"
+export PYTHONUNBUFFERED=1           # 进度日志逐行落盘，不攒在 Python 的块缓冲里
 
 DATA_DIR="ml/datasets/text/data/detectrl"
 SRC_DIR="${DETECTRL_SRC:-ml/datasets/text/raw/nlpcc2025-task1}"
 CFG_DIR="ml/configs/text/course"
 CKPT_DIR="ml/checkpoints/text/course"
+TOTAL_LOG="${CKPT_DIR}/run-all.log"    # 总日志：一条命令一行时间线，同时追加各命令完整输出
+RUN_T0=$(date +%s)
 ZS_DIR="${CKPT_DIR}/zeroshot"
 EXPS=(c1-cls-plain c2-cls c3-fusion c4-no-cnn c5-no-surface c6-fusion-mtl)
 SEED_EXPS=(c1-cls-plain c3-fusion)   # 实验规范 §4：关键对比跑 3 个种子（42 为默认，另补 43 / 44）
@@ -37,48 +40,112 @@ run_name() {
   if [ -n "${2:-}" ]; then echo "$1-s$2"; else echo "$1"; fi
 }
 
+# ---------------------------------------------------------------------------
+# 日志：每组实验各自一份日志（实验规范 §6 的 <编号>.train.log / <编号>.eval.log），
+# 同时把全部命令的起止时间、耗时、退出码记进一份总日志 ${TOTAL_LOG}
+# ---------------------------------------------------------------------------
+
+ts() { date '+%Y-%m-%d %H:%M:%S'; }
+
+# 写一行到控制台 + 总日志；给了本步日志路径时一并追加
+note() {
+  local logfile="${1:-}"
+  shift
+  mkdir -p "${CKPT_DIR}"
+  if [ -n "${logfile}" ]; then
+    printf '%s\n' "$*" | tee -a "${logfile}" "${TOTAL_LOG}"
+  else
+    printf '%s\n' "$*" | tee -a "${TOTAL_LOG}"
+  fi
+}
+
+# 执行一条命令：记录开始 / 结束时间、耗时、退出码；失败立刻打印错误摘要并终止脚本，
+# 不会静默跳到下一组实验。
+# 用法：run_cmd <标签> <本步日志路径，空串表示只写总日志> -- <命令...>
+run_cmd() {
+  local label="$1" logfile="${2:-}"
+  shift 2
+  [ "${1:-}" = "--" ] && shift
+  [ -n "${logfile}" ] && mkdir -p "$(dirname "${logfile}")"
+  local t_start rc elapsed tail_txt=""
+  t_start=$(date +%s)
+  note "${logfile}" "[$(ts)] >>> BEGIN ${label}"
+  # 单条命令的失败要在这里显式取退出码，不能被 set -e 直接吞掉
+  set +e
+  if [ -n "${logfile}" ]; then
+    "$@" 2>&1 | tee -a "${logfile}" "${TOTAL_LOG}"
+  else
+    "$@" 2>&1 | tee -a "${TOTAL_LOG}"
+  fi
+  rc=${PIPESTATUS[0]}
+  set -e
+  elapsed=$(( $(date +%s) - t_start ))
+  if [ "${rc}" -eq 0 ]; then
+    note "${logfile}" "[$(ts)] <<< END   ${label} exit=0 elapsed=${elapsed}s"
+    return 0
+  fi
+  # 先把错误摘要切出来，再写结束行，避免摘要里全是收尾信息
+  tail_txt="$(tail -n 20 "${logfile:-${TOTAL_LOG}}" 2>/dev/null || true)"
+  note "${logfile}" "[$(ts)] <<< END   ${label} exit=${rc} elapsed=${elapsed}s"
+  note "${logfile}" "!!!! ${label} 失败（exit=${rc}，耗时 ${elapsed}s），已中止，后续步骤不再执行"
+  note "${logfile}" "---- 错误摘要：$(basename "${logfile:-${TOTAL_LOG}}") 末 20 行 ----"
+  printf '%s\n' "${tail_txt}" | tee -a "${TOTAL_LOG}"
+  exit "${rc}"
+}
+
+_on_exit() {
+  local rc=$?
+  note "" "[$(ts)] ##### course_nlp.sh 结束 exit=${rc} 总耗时=$(( $(date +%s) - RUN_T0 ))s 总日志=${TOTAL_LOG}" || true
+  return "${rc}"
+}
+trap _on_exit EXIT
+
 step_data() {
   if [ ! -f "${SRC_DIR}/data/test_with_label.json" ]; then
-    echo "=== [data] clone NLPCC-2025-Task1 → ${SRC_DIR} ==="
+    note "" "=== [data] clone NLPCC-2025-Task1 → ${SRC_DIR} ==="
     rm -rf "${SRC_DIR}"
-    git clone --depth 1 https://github.com/NLP2CT/NLPCC-2025-Task1 "${SRC_DIR}"
+    run_cmd "data.clone" "" -- git clone --depth 1 https://github.com/NLP2CT/NLPCC-2025-Task1 "${SRC_DIR}"
   fi
-  python -m ml.datasets.text.ingest_detectrl --src "${SRC_DIR}/data" --out "${DATA_DIR}"
+  note "" "=== [data] ingest → ${DATA_DIR} ==="
+  run_cmd "data.ingest" "" -- python -m ml.datasets.text.ingest_detectrl --src "${SRC_DIR}/data" --out "${DATA_DIR}"
 }
 
 step_smoke() {
-  python -m ml.training.text.train --config "${CFG_DIR}/course-c3-fusion.yaml" \
+  note "" "=== [smoke] 200 条 dry-run + 零样本 16 条 ==="
+  run_cmd "smoke.train" "" -- python -m ml.training.text.train --config "${CFG_DIR}/course-c3-fusion.yaml" \
     --max-train-samples 200 --epochs 1 --dry-run
   # 零样本：下载两个模型，用 val 和 512 字档各 16 条试跑，确认显存够；产物写到临时目录，不污染正式结果
   local tmp
   tmp="$(mktemp -d)"
-  python -m ml.experiments.course_nlp.zeroshot score --data-dir "${DATA_DIR}" --out "${tmp}" \
+  run_cmd "smoke.zeroshot.score" "" -- python -m ml.experiments.course_nlp.zeroshot score --data-dir "${DATA_DIR}" --out "${tmp}" \
     --splits val,eval_len512 --max-samples 16 --batch-size "${ZS_BATCH}" \
     --observer "${ZS_OBSERVER}" --performer "${ZS_PERFORMER}"
-  python -m ml.experiments.course_nlp.zeroshot eval --out "${tmp}"
+  run_cmd "smoke.zeroshot.eval" "" -- python -m ml.experiments.course_nlp.zeroshot eval --out "${tmp}"
   rm -rf "${tmp}"
-  echo "smoke OK"
+  note "" "smoke OK"
 }
 
 step_train() {
-  local exp="$1" seed="${2:-}" name
+  local exp="$1" seed="${2:-}" name log
   name="$(run_name "$exp" "$seed")"
-  echo "=== [train] ${name} ==="
-  python -m ml.training.text.train --config "${CFG_DIR}/course-${exp}.yaml" ${seed:+--seed "$seed"} \
-    2>&1 | tee "${CKPT_DIR}/${name}.train.log"
+  log="${CKPT_DIR}/${name}/${name}.train.log"      # §6：日志落在该组自己的产物目录
+  note "" "=== [train] ${name} → ${log} ==="
+  run_cmd "train:${name}" "${log}" -- python -m ml.training.text.train \
+    --config "${CFG_DIR}/course-${exp}.yaml" ${seed:+--seed "${seed}"}
 }
 
 step_eval() {
-  local exp="$1" seed="${2:-}" name
+  local exp="$1" seed="${2:-}" name log
   name="$(run_name "$exp" "$seed")"
-  echo "=== [eval] ${name} ==="
+  log="${CKPT_DIR}/${name}/${name}.eval.log"
+  note "" "=== [eval] ${name} ==="
   # 主结果：校准后 0.5 阈值（实验规范 §2.3）
-  python -m ml.evaluation.text.eval --checkpoint "${CKPT_DIR}/${name}/best.pth" \
-    --evalset-dir "${DATA_DIR}/evalsets" 2>&1 | tee "${CKPT_DIR}/${name}.eval.log"
+  run_cmd "eval:${name}" "${log}" -- python -m ml.evaluation.text.eval \
+    --checkpoint "${CKPT_DIR}/${name}/best.pth" --evalset-dir "${DATA_DIR}/evalsets"
   # 补充：val 上的 Youden 阈值，对照 val / test 先验差异的影响
-  python -m ml.evaluation.text.eval --checkpoint "${CKPT_DIR}/${name}/best.pth" \
-    --evalset-dir "${DATA_DIR}/evalsets" --threshold-key youden \
-    --out "${CKPT_DIR}/${name}/eval-report.youden.json" 2>&1 | tee "${CKPT_DIR}/${name}.eval-youden.log"
+  run_cmd "eval-youden:${name}" "${CKPT_DIR}/${name}/${name}.eval-youden.log" -- python -m ml.evaluation.text.eval \
+    --checkpoint "${CKPT_DIR}/${name}/best.pth" --evalset-dir "${DATA_DIR}/evalsets" --threshold-key youden \
+    --out "${CKPT_DIR}/${name}/eval-report.youden.json"
 }
 
 step_seeds() {
@@ -88,23 +155,25 @@ step_seeds() {
 }
 
 step_zeroshot() {
-  echo "=== [zeroshot] ${ZS_OBSERVER} / ${ZS_PERFORMER} ==="
+  note "" "=== [zeroshot] ${ZS_OBSERVER} / ${ZS_PERFORMER} ==="
   mkdir -p "${ZS_DIR}"
   # val 与评测集先跑：z 系列结果只依赖这两部分；train 的分数留给第二阶段 f 系列当特征
-  python -m ml.experiments.course_nlp.zeroshot score --data-dir "${DATA_DIR}" --out "${ZS_DIR}" \
-    --splits val,evalsets,train --batch-size "${ZS_BATCH}" \
-    --observer "${ZS_OBSERVER}" --performer "${ZS_PERFORMER}" 2>&1 | tee "${CKPT_DIR}/zeroshot.score.log"
-  python -m ml.experiments.course_nlp.zeroshot eval --out "${ZS_DIR}" 2>&1 | tee "${CKPT_DIR}/zeroshot.eval.log"
+  run_cmd "zeroshot.score" "${CKPT_DIR}/zeroshot.score.log" -- python -m ml.experiments.course_nlp.zeroshot score \
+    --data-dir "${DATA_DIR}" --out "${ZS_DIR}" --splits val,evalsets,train --batch-size "${ZS_BATCH}" \
+    --observer "${ZS_OBSERVER}" --performer "${ZS_PERFORMER}"
+  run_cmd "zeroshot.eval" "${CKPT_DIR}/zeroshot.eval.log" -- python -m ml.experiments.course_nlp.zeroshot eval --out "${ZS_DIR}"
 }
 
 step_baselines() {
-  echo "=== [baselines] b1–b3 ==="
-  python -m ml.experiments.course_nlp.baselines --config "${CFG_DIR}/course-c3-fusion.yaml"     --evalset-dir "${DATA_DIR}/evalsets" --out "${CKPT_DIR}" 2>&1 | tee "${CKPT_DIR}/baselines.log"
+  note "" "=== [baselines] b1–b3 ==="
+  run_cmd "baselines" "${CKPT_DIR}/baselines.log" -- python -m ml.experiments.course_nlp.baselines \
+    --config "${CFG_DIR}/course-c3-fusion.yaml" --evalset-dir "${DATA_DIR}/evalsets" --out "${CKPT_DIR}"
 }
 
 step_aggregate() {
   # 远程先在产物目录生成一份，随 pack 回传；正式的 docs/reports/course-nlp/results.md 在本地由回传包生成
-  python -m ml.experiments.course_nlp.aggregate --root "${CKPT_DIR}" --out "${CKPT_DIR}/results.md"
+  note "" "=== [aggregate] → ${CKPT_DIR}/results.md ==="
+  run_cmd "aggregate" "" -- python -m ml.experiments.course_nlp.aggregate --root "${CKPT_DIR}" --out "${CKPT_DIR}/results.md"
 }
 
 step_pack() {
@@ -116,7 +185,7 @@ step_pack() {
     -o -name config.snapshot.yaml -o -name 'run-meta*.json' -o -name '*.log' \
     -o -path './zeroshot/scores/*.jsonl' -o -path ./results.md \) | sort) > "${list}"
   tar -czf "${out}" -C "${CKPT_DIR}" -T "${list}"
-  echo "打包完成：${out}（$(wc -l < "${list}") 个文件）"
+  note "" "打包完成：${out}（$(wc -l < "${list}") 个文件）"
   rm -f "${list}"
 }
 

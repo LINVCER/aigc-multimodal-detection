@@ -108,10 +108,11 @@ bash training/scripts/course_nlp.sh pack
 | `z1-loglik/` … `z4-binoculars/eval-report.json` | 各方法评测结果 |
 | `run-meta.score.json` / `run-meta.eval.json` | 运行信息 |
 
-日志写到 `ml/checkpoints/text/course/` 下：
+日志写到 `ml/checkpoints/text/course/` 下，每组实验的日志落在自己的产物目录里（实验规范 §6）：
 
-- `<exp>.train.log`、`<exp>.eval.log`、`<exp>.eval-youden.log`
-- `zeroshot.score.log`、`zeroshot.eval.log`
+- `<exp>/<exp>.train.log`、`<exp>/<exp>.eval.log`、`<exp>/<exp>.eval-youden.log`
+- `zeroshot.score.log`、`zeroshot.eval.log`、`baselines.log`
+- `run-all.log`：总日志，逐条记录命令的开始 / 结束时间、耗时、退出码；命令失败时附错误摘要并中止，不会继续下一组
 
 b 系列产出写在 `ml/checkpoints/text/course/b*/`，文件与 c 系列相同，只是没有权重；`metrics.json` 额外记录 C 网格搜索的结果。
 
