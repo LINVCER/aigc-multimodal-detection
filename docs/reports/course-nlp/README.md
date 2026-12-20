@@ -155,6 +155,45 @@ python -m ml.experiments.course_nlp.aggregate --root <解压目录> --out docs/r
 
 **显存提醒**：FGM 修好后会解冻 word embedding。RoBERTa（2.1 万词表）只多几百 MB。产品用的 mDeBERTa 有 25 万词表，优化器状态加上 EMA 约多占 3 GB，小显存卡训练产品模型时需要留意。
 
+## 5.1 课程演示
+
+课程演示是一套独立的本机网页（`ml/experiments/course_nlp/demo/`），**和产品的推理服务、前端完全分开**：
+
+- 不用 `deploy/inference-python` 和 `aigc-web`，不读写产品 `.env`，不登记 `VERSIONS.md`；
+- 只监听 `127.0.0.1`，不提供修改监听地址的参数，局域网内其他机器访问不到；
+- 只依赖 Python 标准库加训练侧的 checkpoint 加载代码，概率口径与 `eval.py` 完全一致；
+- 示例文本在运行时从本地评测集随机抽取，不写进仓库。
+
+在有 `best.pth` 的机器上运行：
+
+```bash
+python -m ml.experiments.course_nlp.demo.server \
+  --model c1=ml/checkpoints/text/course/c1-cls-plain-1ep/best.pth \
+  --model c3=ml/checkpoints/text/course/c3-fusion/best.pth
+# 浏览器打开 http://127.0.0.1:7860
+```
+
+| 参数 | 说明 |
+|---|---|
+| `--model 名称=路径` | 可重复给多个，结果并排对比 |
+| `--threshold-key` | 默认 `default_0_5`（主结果口径），可改 `youden` |
+| `--seed` | 固定示例抽样，排练和正式演示抽到同一组示例 |
+| `--online` | 默认只用本地缓存的分词器和骨干，避免现场卡在下载；首次运行若缓存缺失再加此参数 |
+
+页面分四块：
+
+1. **输入**：可以手动输入，也可以点示例按钮抽取，示例分为正常、三种攻击、64 字短文本；
+2. **检测结果**：显示每个模型校准后的 AI 概率、阈值位置和判定，示例检测后会揭晓真实标签并标出对错；
+3. **文体读数**：句长、连接词、TTR 等，说明融合模型的文体特征支路在看什么；
+4. **本场记录**：每次检测记一行，改几个字再测时显示概率变化，同时统计各模型的命中数。
+
+演示建议：
+- 先演示正常样本；
+- 再演示攻击样本，可以先让台下猜，再点检测；
+- 最后如实演示 64 字短文本判错的情况；
+- 用 CPU 推理即可，单条不到 1 秒；
+- 提前录一份屏幕录像备用。
+
 ## 6. 本地验证
 
 本地 CPU 用 `hf-internal-testing/tiny-random-BertModel` 做冒烟测试，以下各项都已通过：
