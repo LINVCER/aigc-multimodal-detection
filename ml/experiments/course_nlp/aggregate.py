@@ -10,9 +10,10 @@ run 目录名形如 c3-fusion 或 c3-fusion-s43（-s 后为种子）。
 1. 主结果：全测试集 Macro-F1（官方口径，6 套评测集混淆矩阵相加）+ 各评测集 Macro-F1
 2. 各评测集 AUROC（不依赖阈值）
 3. Youden 阈值下的 Macro-F1（c / f / b；z 系列主结果即 Youden）
-4. 攻击细分：三种攻击下 AI 的召回，以及人类样本的 FPR
-5. 显著性判定：多种子实验相对对照组（默认 c1-cls-plain-1ep）的差值，按实验规范 §4 判"提升 / 持平 / 下降"
-6. 运行信息：commit、GPU、显存峰值、耗时
+4. f3-lencal 长度分档校准后的 Macro-F1（后处理，作用于各微调模型）
+5. 攻击细分：三种攻击下 AI 的召回，以及人类样本的 FPR
+6. 显著性判定：多种子实验相对对照组（默认 c1-cls-plain-1ep）的差值，按实验规范 §4 判"提升 / 持平 / 下降"
+7. 运行信息：commit、GPU、显存峰值、耗时
 
 用法::
 
@@ -85,7 +86,9 @@ def discover_runs(root: str) -> list[dict]:
         main = _load(rep_path)
         # z 系列的主结果本身就是 val Youden 阈值，没有单独的 youden 报告
         youden = _load(os.path.join(d, "eval-report.youden.json"))
-        runs.append({"name": name, "code": code, "seed": seed, "main": main, "youden": youden, "meta": meta})
+        lencal = _load(os.path.join(d, "eval-report.lencal.json"))     # f3-lencal 后处理结果，可能没有
+        runs.append({"name": name, "code": code, "seed": seed, "main": main, "youden": youden, "lencal": lencal,
+                     "meta": meta})
     return runs
 
 
@@ -323,11 +326,15 @@ def render(root: str, baseline: str = DEFAULT_BASELINE) -> str:
         "", "## 3. Youden 阈值下的 Macro-F1（补充）", "",
         "阈值在 val 上取 Youden 点，用于对照 val（AI 约 61%）与测试集（1:1）的先验差异。z 系列主结果已是 Youden，见第 1 节。", "",
         metric_table(runs, [c for c in codes if not c.startswith("z")], "youden", "macro_f1", with_overall=True),
-        "", "## 4. 攻击细分（attack 集，主结果阈值）", "",
+        "", "## 4. 长度分档校准后的 Macro-F1（f3-lencal，后处理）", "",
+        "不重新训练：在 val 的截断副本上按长度分档拟合温度 + Platt（每档 1:1），推理时按字数选档，阈值 0.5。"
+        "只用 val，不碰测试集；与第 1 节逐行对比即为该方法的增益。", "",
+        metric_table(runs, [c for c in codes if c[:1] in SEEDED_PREFIXES], "lencal", "macro_f1", with_overall=True),
+        "", "## 5. 攻击细分（attack 集，主结果阈值）", "",
         attack_table(runs, codes),
-        "", f"## 5. 显著性判定（相对 {baseline}，实验规范 §4）", "",
+        "", f"## 6. 显著性判定（相对 {baseline}，实验规范 §4）", "",
         significance_table(runs, codes, baseline),
-        "", "## 6. 运行信息", "",
+        "", "## 7. 运行信息", "",
         runinfo_table(runs), "",
     ]
     return "\n".join(parts)

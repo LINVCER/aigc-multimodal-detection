@@ -6,7 +6,7 @@
 #   bash training/scripts/course_nlp.sh data                  # 拉 NLPCC-2025-Task1 数据并转 schema
 #   bash training/scripts/course_nlp.sh smoke                 # 200 条 dry-run + 零样本 16 条，验证链路与显存
 #   bash training/scripts/course_nlp.sh train c3-fusion [43]  # 按主矩阵口径训练单个实验；第二个参数为种子（缺省 42）
-#   bash training/scripts/course_nlp.sh eval  c3-fusion [43]  # 在 6 套评测集上评估（0.5 阈值 + val Youden 阈值各一份）
+#   bash training/scripts/course_nlp.sh eval  c3-fusion [43]  # 6 套评测集：0.5 阈值、val Youden 阈值、f3 长度分档校准各一份
 #   bash training/scripts/course_nlp.sh seeds                 # 关键对比（c1-1ep / c3）补跑种子 43、44
 #   bash training/scripts/course_nlp.sh zeroshot              # z 系列零样本基线：打分（val / 评测集 / train）+ 评估
 #   bash training/scripts/course_nlp.sh baselines             # b 系列传统基线（TF-IDF + LR / SVM、文体特征 + LR，CPU 即可）
@@ -179,6 +179,9 @@ step_eval() {
   run_cmd "eval-youden:${name}" "${CKPT_DIR}/${name}/${name}.eval-youden.log" -- python -m ml.evaluation.text.eval \
     --checkpoint "${CKPT_DIR}/${name}/best.pth" --evalset-dir "${DATA_DIR}/evalsets" --threshold-key youden \
     --out "${CKPT_DIR}/${name}/eval-report.youden.json"
+  # f3-lencal：长度分档校准（后处理，只用 val），结果单独写 eval-report.lencal.json，不影响主结果
+  run_cmd "lencal:${name}" "${CKPT_DIR}/${name}/${name}.lencal.log" -- python -m ml.experiments.course_nlp.lencal \
+    --checkpoint "${CKPT_DIR}/${name}/best.pth" --val-jsonl "${DATA_DIR}/val.jsonl" --evalset-dir "${DATA_DIR}/evalsets"
 }
 
 step_seeds() {
