@@ -42,6 +42,7 @@ from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
 from ml.common.checkpoint import save_checkpoint
 from ml.common.fusion_model import ARCH_FUSION, FusionAIGCDetector, freeze_backbone_except_last
 from ml.common.run_meta import write_run_meta
+from ml.common.surface_features import SURFACE_TOKENIZER, require_jieba
 from ml.common.surface_features import SURFACE_DIM, SURFACE_FEATURE_VERSION, SurfaceScaler
 from ml.datasets.text.schema import SOURCE_FAMILIES
 from ml.training.text.calibration import (
@@ -79,6 +80,23 @@ def _peak_mem_gb() -> float:
 def load_config(path: str) -> dict:
     with open(path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
+
+
+def apply_tag_override(cfg: dict, tag: str) -> dict:
+    """
+    给运行加后缀标签（如 1ep），用于同一配置改了训练轮数等运行期参数的变体，避免覆盖原编号的结果
+    输出目录与版本号追加 -{tag}；与 --seed 同时使用时先加标签再加种子，得到 <编号>-{tag}-s{seed}
+    @param cfg 已加载的配置字典（原地修改）
+    @param tag 标签，只允许字母、数字和短横线
+    @return 修改后的配置字典
+    """
+    if not tag or not all(ch.isalnum() or ch == "-" for ch in tag):
+        raise SystemExit(f"--tag 只能包含字母、数字和短横线：{tag!r}")
+    ocfg = cfg["output"]
+    ocfg["checkpoint_dir"] = ocfg["checkpoint_dir"].rstrip("/\\") + f"-{tag}/"
+    if cfg.get("version"):
+        cfg["version"] = f"{cfg['version']}-{tag}"
+    return cfg
 
 
 def apply_seed_override(cfg: dict, seed: int) -> dict:
@@ -186,6 +204,9 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
     use_surface = arch == ARCH_FUSION and bool(mcfg.get("use_surface", True))
     num_sources = len(SOURCE_FAMILIES) if mcfg.get("use_source_head") else 0
     epochs = int(epochs_override or tcfg["epochs"])
+    tcfg["epochs"] = epochs   # 写回配置，config.snapshot.yaml 记录的就是实际轮数
+    if use_surface:
+        require_jieba("融合模型的文体特征支路")
 
     # ---- 数据
     min_chars = int(dcfg.get("min_chars", 120))
@@ -401,6 +422,7 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
     micro_done, last_log = 0, time.time()
     for epoch in range(epochs):
         run_loss, run_correct, run_n = 0.0, 0, 0
+        t_epoch = time.time()   # speed 按本 epoch 的样本数 / 本 epoch 耗时计算（run_n 每个 epoch 清零）
         optimizer.zero_grad(set_to_none=True)
         for step, batch in enumerate(train_loader):
             loss, logits = forward_loss(batch)
@@ -442,7 +464,7 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
                          "elapsed=%.0fs peak_mem=%.2fGB",
                          epoch + 1, epochs, step + 1, steps_per_epoch, 100.0 * micro_done / planned_micro,
                          run_loss / (step + 1), run_correct / max(run_n, 1), scheduler.get_last_lr()[0],
-                         run_n / max(now - t0, 1e-6), now - t0, _peak_mem_gb())
+                         run_n / max(now - t_epoch, 1e-6), now - t0, _peak_mem_gb())
                 last_log = now
             if dry_run and step >= 2:
                 break
@@ -481,7 +503,9 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
     if not dry_run:
         write_run_meta(out_dir, {"stage": "train", "version": cfg.get("version"), "seed": seed,
                                  "sample_seed": sample_seed, "train_time_sec": best_metrics["train_time_sec"],
-                                 "train_samples": len(train_samples), "epochs": epochs, "precision": precision})
+                                 "train_samples": len(train_samples), "epochs": epochs, "precision": precision,
+                                 "gradient_checkpointing": bool(mcfg.get("gradient_checkpointing")),
+                                 "surface_tokenizer": SURFACE_TOKENIZER if use_surface else None})
     if mlrun:
         import mlflow
         mlflow.log_artifact(os.path.join(out_dir, "metrics.json"))
@@ -512,8 +536,15 @@ def main() -> None:
     p.add_argument("--dry-run", action="store_true", help="只跑几个 step 验证链路，不落盘")
     p.add_argument("--seed", type=int, default=None,
                    help="多种子重复实验：覆盖 train.seed，输出目录与版本号追加 -s{seed}；训练采样不变")
+    p.add_argument("--tag", default=None, help="运行变体标签（如 1ep），输出目录与版本号追加 -{tag}")
+    p.add_argument("--grad-ckpt", action="store_true",
+                   help="开启梯度检查点（显存不足时用，不改变计算结果），写入配置快照")
     args = p.parse_args()
     cfg = load_config(args.config)
+    if args.grad_ckpt:
+        cfg["model"]["gradient_checkpointing"] = True
+    if args.tag:
+        apply_tag_override(cfg, args.tag)
     if args.seed is not None:
         apply_seed_override(cfg, args.seed)
     train(cfg, max_train_samples=args.max_train_samples, epochs_override=args.epochs, dry_run=args.dry_run)

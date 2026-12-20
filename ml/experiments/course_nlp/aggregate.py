@@ -11,7 +11,7 @@ run 目录名形如 c3-fusion 或 c3-fusion-s43（-s 后为种子）。
 2. 各评测集 AUROC（不依赖阈值）
 3. Youden 阈值下的 Macro-F1（c / f / b；z 系列主结果即 Youden）
 4. 攻击细分：三种攻击下 AI 的召回，以及人类样本的 FPR
-5. 显著性判定：多种子实验相对 c1 的差值，按实验规范 §4 判"提升 / 持平 / 下降"
+5. 显著性判定：多种子实验相对对照组（默认 c1-cls-plain-1ep）的差值，按实验规范 §4 判"提升 / 持平 / 下降"
 6. 运行信息：commit、GPU、显存峰值、耗时
 
 用法::
@@ -35,7 +35,8 @@ import numpy as np
 SETS = ("normal", "attack", "len64", "len128", "len256", "len512")
 ATTACKS = ("mixcase", "backtranslate", "homoglyph")
 PREFIX_ORDER = {"c": 0, "f": 1, "b": 2, "z": 3}
-BASELINE = "c1-cls-plain"
+# 显著性判定的对照组：主实验矩阵统一为 1 epoch（实验规范 §3.1），因此对照是 1 epoch 的 c1
+DEFAULT_BASELINE = "c1-cls-plain-1ep"
 DEFAULT_SEED = 42
 MIN_DELTA = 0.005          # 实验规范 §4：Macro-F1 差值至少 0.005 才可能算提升
 SEEDED_PREFIXES = ("c", "f")   # 有训练随机性、需要多种子的系列；b / z 是确定性的
@@ -237,22 +238,23 @@ def attack_table(runs: list[dict], codes: list[str]) -> str:
         if rows else "（暂无结果）"
 
 
-def significance_table(runs: list[dict], codes: list[str]) -> str:
+def significance_table(runs: list[dict], codes: list[str], baseline: str = DEFAULT_BASELINE) -> str:
     """
-    实验规范 §4：多种子实验相对 c1 的判定。差值绝对值大于两组标准差的较大者且不小于 0.005 才算提升 / 下降
+    实验规范 §4：多种子实验相对对照组的判定。差值绝对值大于两组标准差的较大者且不小于 0.005 才算提升 / 下降
     @param runs 实验列表
     @param codes 有序编号
+    @param baseline 对照组编号
     @return 表格文本
     """
     metrics = {"全测试集": collect(runs, "main", overall_macro_f1),
                "normal": collect(runs, "main", lambda rep: rep["sets"]["normal"]["macro_f1"]),
                "attack": collect(runs, "main", lambda rep: rep["sets"]["attack"]["macro_f1"])}
-    base = {k: mean_std(v.get(BASELINE, [])) for k, v in metrics.items()}
+    base = {k: mean_std(v.get(baseline, [])) for k, v in metrics.items()}
     if base["全测试集"][2] < 2:
-        return f"（{BASELINE} 不足 2 个种子，暂不判定）"
+        return f"（{baseline} 不足 2 个种子，暂不判定）"
     rows = []
     for c in codes:
-        if c == BASELINE or c[:1] not in SEEDED_PREFIXES:
+        if c == baseline or c[:1] not in SEEDED_PREFIXES:
             continue
         row = [c]
         for k, col in metrics.items():
@@ -267,7 +269,7 @@ def significance_table(runs: list[dict], codes: list[str]) -> str:
                 verdict = "提升" if delta > 0 else "下降"
             row.append(f"{delta:+.4f}（阈 {bar:.4f}）{verdict}")
         rows.append(row)
-    return md_table(["编号（对比 " + BASELINE + "）"] + list(metrics), rows) if rows else "（暂无多种子实验）"
+    return md_table(["编号（对比 " + baseline + "）"] + list(metrics), rows) if rows else "（暂无多种子实验）"
 
 
 def runinfo_table(runs: list[dict]) -> str:
@@ -289,10 +291,11 @@ def runinfo_table(runs: list[dict]) -> str:
     return md_table(["运行", "种子", "commit", "GPU", "显存峰值", "耗时"], rows) if rows else "（暂无）"
 
 
-def render(root: str) -> str:
+def render(root: str, baseline: str = DEFAULT_BASELINE) -> str:
     """
     生成完整 results.md 文本
     @param root 产物根目录
+    @param baseline 显著性判定的对照组编号
     @return markdown 文本
     """
     runs = discover_runs(root)
@@ -322,8 +325,8 @@ def render(root: str) -> str:
         metric_table(runs, [c for c in codes if not c.startswith("z")], "youden", "macro_f1", with_overall=True),
         "", "## 4. 攻击细分（attack 集，主结果阈值）", "",
         attack_table(runs, codes),
-        "", f"## 5. 显著性判定（相对 {BASELINE}，实验规范 §4）", "",
-        significance_table(runs, codes),
+        "", f"## 5. 显著性判定（相对 {baseline}，实验规范 §4）", "",
+        significance_table(runs, codes, baseline),
         "", "## 6. 运行信息", "",
         runinfo_table(runs), "",
     ]
@@ -335,8 +338,9 @@ def main() -> None:
     p = argparse.ArgumentParser(description="汇总课程实验结果为 results.md")
     p.add_argument("--root", default="ml/checkpoints/text/course", help="产物根目录或 pack 解压目录")
     p.add_argument("--out", default="docs/reports/course-nlp/results.md")
+    p.add_argument("--baseline", default=DEFAULT_BASELINE, help="显著性判定的对照组编号")
     args = p.parse_args()
-    text = render(args.root)
+    text = render(args.root, args.baseline)
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     with open(args.out, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)

@@ -27,7 +27,7 @@ import numpy as np
 import yaml
 
 from ml.common.run_meta import write_run_meta
-from ml.common.surface_features import extract_surface_features_batch
+from ml.common.surface_features import SURFACE_TOKENIZER, extract_surface_features_batch, require_jieba
 from ml.experiments.course_nlp.report import build_report, dump_json, youden_threshold
 from ml.training.text.calibration import auroc
 from ml.training.text.data import augment_mix_sampler, load_jsonl, scenario_balanced_sampler
@@ -211,6 +211,7 @@ def main() -> None:
 
     if "b3-surface-lr" in only:
         from sklearn.preprocessing import StandardScaler
+        require_jieba("b3 文体特征基线")
         t0 = time.time()
         raw = {k: extract_surface_features_batch(texts[k]) for k in splits}
         scaler = StandardScaler().fit(raw["train"])                # 只在训练集上拟合
@@ -218,7 +219,8 @@ def main() -> None:
         feat_time = time.time() - t0
         log.info("文体特征 %d 维，耗时 %.1fs", x["train"].shape[1], feat_time)
         run_method("b3-surface-lr", "lr", x, ys, augs, args.out, {**common, "features": "surface",
-                                                                  "surface_dim": int(x["train"].shape[1])},
+                                                                  "surface_dim": int(x["train"].shape[1]),
+                                                                  "surface_tokenizer": SURFACE_TOKENIZER},
                    feat_time)
 
 

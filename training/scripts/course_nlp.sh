@@ -5,16 +5,19 @@
 # 用法:
 #   bash training/scripts/course_nlp.sh data                  # 拉 NLPCC-2025-Task1 数据并转 schema
 #   bash training/scripts/course_nlp.sh smoke                 # 200 条 dry-run + 零样本 16 条，验证链路与显存
-#   bash training/scripts/course_nlp.sh train c3-fusion [43]  # 训练单个实验；第二个参数为种子（缺省用配置里的 42）
+#   bash training/scripts/course_nlp.sh train c3-fusion [43]  # 按主矩阵口径训练单个实验；第二个参数为种子（缺省 42）
 #   bash training/scripts/course_nlp.sh eval  c3-fusion [43]  # 在 6 套评测集上评估（0.5 阈值 + val Youden 阈值各一份）
-#   bash training/scripts/course_nlp.sh seeds                 # 关键对比（c1 / c3）补跑种子 43、44
+#   bash training/scripts/course_nlp.sh seeds                 # 关键对比（c1-1ep / c3）补跑种子 43、44
 #   bash training/scripts/course_nlp.sh zeroshot              # z 系列零样本基线：打分（val / 评测集 / train）+ 评估
 #   bash training/scripts/course_nlp.sh baselines             # b 系列传统基线（TF-IDF + LR / SVM、文体特征 + LR，CPU 即可）
 #   bash training/scripts/course_nlp.sh aggregate             # 汇总全部结果为 results.md
 #   bash training/scripts/course_nlp.sh all                   # data → c1–c6 → baselines → seeds → zeroshot → aggregate → pack
 #   bash training/scripts/course_nlp.sh pack                  # 打包指标 / 日志 / 运行信息 / 零样本分数，不含权重
 # 实验名：c1-cls-plain / c2-cls / c3-fusion / c4-no-cnn / c5-no-surface / c6-fusion-mtl
-# 环境变量：ZS_OBSERVER / ZS_PERFORMER（零样本模型，默认 Qwen2.5-1.5B / -Instruct）、ZS_BATCH（默认 8）
+# 主矩阵口径（实验规范 §3.1）：1 epoch + 梯度检查点；c1 的产物目录为 c1-cls-plain-1ep，其余组不带后缀
+# 训练环境变量：EPOCHS（默认 1）、GRAD_CKPT（默认 1）、RUN_TAG（目录后缀；改了轮数必须给，如 RUN_TAG=3ep EPOCHS=3）、
+#   FORCE=1（允许覆盖已有 best.pth，仅用于实验规范 §7 的崩溃重跑）
+# 零样本环境变量：ZS_OBSERVER / ZS_PERFORMER（默认 Qwen2.5-1.5B / -Instruct）、ZS_BATCH（默认 8）
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."          # 仓库根，以便 python -m ml.xxx
@@ -31,13 +34,28 @@ ZS_DIR="${CKPT_DIR}/zeroshot"
 EXPS=(c1-cls-plain c2-cls c3-fusion c4-no-cnn c5-no-surface c6-fusion-mtl)
 SEED_EXPS=(c1-cls-plain c3-fusion)   # 实验规范 §4：关键对比跑 3 个种子（42 为默认，另补 43 / 44）
 EXTRA_SEEDS=(43 44)
+MAIN_EPOCHS=1                        # 主矩阵轮数（6 GB 显存约束下统一为 1 epoch，见实验规范 §3.1）
+EPOCHS="${EPOCHS:-${MAIN_EPOCHS}}"
+GRAD_CKPT="${GRAD_CKPT:-1}"
 ZS_OBSERVER="${ZS_OBSERVER:-Qwen/Qwen2.5-1.5B}"
 ZS_PERFORMER="${ZS_PERFORMER:-Qwen/Qwen2.5-1.5B-Instruct}"
 ZS_BATCH="${ZS_BATCH:-8}"
 
-# 实验名 + 可选种子 → 产物目录名（与 train.py --seed 的 -s{seed} 后缀一致）
+# 主矩阵里各组的默认目录后缀：不带后缀的 c1-cls-plain 是早先 3 epoch 的补充组，1 epoch 版本为 -1ep
+default_tag() {
+  if [ "$1" = "c1-cls-plain" ]; then echo "1ep"; fi
+}
+
+# 本次运行的目录后缀：显式给了 RUN_TAG（包括空串）就用它，否则用主矩阵默认值
+tag_for() {
+  if [ -n "${RUN_TAG+x}" ]; then echo "${RUN_TAG}"; else default_tag "$1"; fi
+}
+
+# 实验名 + 可选种子 → 产物目录名（与 train.py --tag / --seed 的 -{tag}-s{seed} 后缀一致）
 run_name() {
-  if [ -n "${2:-}" ]; then echo "$1-s$2"; else echo "$1"; fi
+  local tag
+  tag="$(tag_for "$1")"
+  echo "$1${tag:+-${tag}}${2:+-s$2}"
 }
 
 # ---------------------------------------------------------------------------
@@ -126,12 +144,26 @@ step_smoke() {
 }
 
 step_train() {
-  local exp="$1" seed="${2:-}" name log
+  local exp="$1" seed="${2:-}" name log tag
   name="$(run_name "$exp" "$seed")"
+  tag="$(tag_for "$exp")"
+  # 编号冻结（实验规范 §3）：轮数偏离主矩阵却沿用默认目录名，会和主矩阵结果混在一起
+  if [ "${EPOCHS}" != "${MAIN_EPOCHS}" ] && [ -z "${RUN_TAG+x}" ]; then
+    note "" "!!!! EPOCHS=${EPOCHS} 与主矩阵（${MAIN_EPOCHS}）不同，请同时给 RUN_TAG（如 RUN_TAG=${EPOCHS}ep）"
+    exit 2
+  fi
+  if [ -f "${CKPT_DIR}/${name}/best.pth" ] && [ "${FORCE:-0}" != "1" ]; then
+    note "" "!!!! ${CKPT_DIR}/${name}/best.pth 已存在，拒绝覆盖；崩溃重跑请加 FORCE=1（实验规范 §7）"
+    exit 2
+  fi
   log="${CKPT_DIR}/${name}/${name}.train.log"      # §6：日志落在该组自己的产物目录
-  note "" "=== [train] ${name} → ${log} ==="
+  note "" "=== [train] ${name}（epochs=${EPOCHS} grad_ckpt=${GRAD_CKPT}）→ ${log} ==="
+  local extra=()
+  [ -n "${tag}" ] && extra+=(--tag "${tag}")
+  [ -n "${seed}" ] && extra+=(--seed "${seed}")
+  [ "${GRAD_CKPT}" = "1" ] && extra+=(--grad-ckpt)
   run_cmd "train:${name}" "${log}" -- python -m ml.training.text.train \
-    --config "${CFG_DIR}/course-${exp}.yaml" ${seed:+--seed "${seed}"}
+    --config "${CFG_DIR}/course-${exp}.yaml" --epochs "${EPOCHS}" ${extra[@]+"${extra[@]}"}
 }
 
 step_eval() {
@@ -192,7 +224,7 @@ step_pack() {
 mkdir -p "${CKPT_DIR}"
 case "${1:-}" in
   data)     step_data ;;
-  smoke)    step_smoke ;;
+  smoke)    TOTAL_LOG="${CKPT_DIR}/run-smoke.log"; step_smoke ;;   # 冒烟不写进正式总日志
   train)    step_train "${2:?需要实验名}" "${3:-}" ;;
   eval)     step_eval "${2:?需要实验名}" "${3:-}" ;;
   seeds)    step_seeds ;;
@@ -202,5 +234,5 @@ case "${1:-}" in
   all)      step_data; for e in "${EXPS[@]}"; do step_train "$e"; step_eval "$e"; done
             step_baselines; step_seeds; step_zeroshot; step_aggregate; step_pack ;;
   pack)     step_pack ;;
-  *)        sed -n '2,17p' "$0"; exit 1 ;;
+  *)        trap - EXIT; sed -n '2,21p' "$0"; exit 1 ;;   # 只打印用法，不记总日志
 esac

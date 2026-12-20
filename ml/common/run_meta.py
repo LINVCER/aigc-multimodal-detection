@@ -67,6 +67,12 @@ def collect_run_meta(extra: dict | None = None) -> dict:
         meta["transformers"] = transformers.__version__
     except ImportError:
         pass
+    # 文体特征在有 / 无 jieba 时数值不同，记录版本便于事后核对（None 表示未安装，走字级退化）
+    try:
+        import jieba
+        meta["jieba"] = getattr(jieba, "__version__", "unknown")
+    except ImportError:
+        meta["jieba"] = None
     meta.update(extra or {})
     return meta
 
