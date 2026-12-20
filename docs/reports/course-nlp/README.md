@@ -36,7 +36,9 @@
 所有实验共用以下设置，每组只改一个因素：
 
 - backbone：`hfl/chinese-roberta-wwm-ext`
-- 3 epoch，batch 16 × 梯度累积 2，lr 2e-5，解冻顶层 8 层，bf16
+- batch 16 × 梯度累积 2，lr 2e-5，解冻顶层 8 层，bf16
+- 轮数：yaml 写的是 3 epoch，受 6 GB 显存限制，**主矩阵统一为 1 epoch 并开梯度检查点**；3 epoch 只作为补充组（c1、c2-3ep、c3-3ep）。划分见实验规范 §3.1
+- 环境必须装 jieba（文体特征依赖它，缺失时训练入口直接报错）
 
 | 编号 | 配置文件 | 内容 | 回答的问题 |
 |---|---|---|---|
@@ -62,19 +64,22 @@ bash training/scripts/course_nlp.sh all      # data → c1–c6 → 传统基线
 
 | 阶段 | 内容 | 次数 |
 |---|---|---|
-| c1–c6 | 每组训练一次，按 0.5 阈值和 val Youden 阈值各评测一次 | 6 次训练 |
+| c1–c6 | 按主矩阵口径（1 epoch + 梯度检查点）每组训练一次，按 0.5 阈值和 val Youden 阈值各评测一次；c1 的目录为 `c1-cls-plain-1ep` | 6 次训练 |
 | baselines | b1 TF-IDF + LR、b2 TF-IDF + 线性 SVM、b3 文体特征 + LR，只用 CPU | 约 5 分钟 |
-| seeds | c1、c3 用种子 43、44 重跑（实验规范 §4） | 4 次训练 |
+| seeds | c1-1ep、c3 用种子 43、44 重跑（实验规范 §4） | 4 次训练 |
 | zeroshot | Qwen2.5-1.5B（observer）和 Qwen2.5-1.5B-Instruct（performer）对 val、6 套评测集、train 打分，再在 val 上定阈值，最后评测 | 约 4.6 万条文本 |
 | aggregate | 汇总为 `results.md`，随包回传 | 秒级 |
 
 也可以单独执行：
 
 ```bash
-bash training/scripts/course_nlp.sh train c3-fusion        # 默认种子（42）
+bash training/scripts/course_nlp.sh train c3-fusion        # 主矩阵口径，默认种子（42）
 bash training/scripts/course_nlp.sh train c3-fusion 43     # 指定种子，产物目录为 c3-fusion-s43/
+bash training/scripts/course_nlp.sh train c1-cls-plain 43  # c1 自动用 -1ep 后缀：c1-cls-plain-1ep-s43/
 bash training/scripts/course_nlp.sh eval  c3-fusion 43
 bash training/scripts/course_nlp.sh seeds
+RUN_TAG=3ep EPOCHS=3 bash training/scripts/course_nlp.sh train c3-fusion   # 补充组：改轮数必须给目录后缀
+FORCE=1 bash training/scripts/course_nlp.sh train c3-fusion 43             # 崩溃后同编号重跑（实验规范 §7）
 bash training/scripts/course_nlp.sh zeroshot               # 可设 ZS_BATCH（默认 8）、ZS_OBSERVER、ZS_PERFORMER
 bash training/scripts/course_nlp.sh baselines
 bash training/scripts/course_nlp.sh aggregate
@@ -89,7 +94,7 @@ bash training/scripts/course_nlp.sh pack
 
 ### 产物
 
-每组产出写在 `ml/checkpoints/text/course/<exp>[-s<种子>]/`：
+每组产出写在 `ml/checkpoints/text/course/<exp>[-<后缀>][-s<种子>]/`：
 
 | 文件 | 内容 |
 |---|---|
@@ -97,8 +102,8 @@ bash training/scripts/course_nlp.sh pack
 | `metrics.json` | val 指标与各类阈值 |
 | `eval-report.json` | 6 套评测集指标（校准后 0.5 阈值，主结果），attack 集另有 `by_augment` 细分 |
 | `eval-report.youden.json` | 同上，改用 val 上的 Youden 阈值 |
-| `run-meta.json` | git commit、工作区是否有改动、GPU 型号与显存峰值、库版本、种子、训练时长 |
-| `config.snapshot.yaml` | 实际生效的配置（含覆盖后的种子） |
+| `run-meta.json` | git commit、工作区是否有改动、GPU 型号与显存峰值、库版本（含 jieba）、种子、实际轮数、是否开梯度检查点、文体特征分词方式、训练时长 |
+| `config.snapshot.yaml` | 实际生效的配置（含覆盖后的种子、轮数、梯度检查点） |
 
 零样本方法的产出写在 `ml/checkpoints/text/course/zeroshot/`：
 
