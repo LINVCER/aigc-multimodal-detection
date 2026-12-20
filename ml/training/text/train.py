@@ -233,11 +233,16 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
     scaler = fit_surface_scaler(train_samples, seed=sample_seed) if use_surface else SurfaceScaler()
 
     oa = dcfg.get("online_augment", {}) or {}
+    lc = dcfg.get("length_crop", {}) or {}      # 长度截断增强（f 系列），只作用于训练集
+    if lc:
+        log.info("length_crop: %s", lc)
     train_ds = TextAIGCDataset(
         train_samples, tokenizer, max_length=int(dcfg.get("max_length", 512)), scaler=scaler, use_surface=use_surface,
         augment_prob=float(oa.get("prob", 0.0)),
         augment_kw={k: float(v) for k, v in oa.items() if k.startswith("p_")},
         seed=seed,
+        crop_prob=float(lc.get("prob", 0.0)),
+        crop_kw={k: int(lc[k]) for k in ("min_chars", "max_chars") if k in lc},
     )
     val_ds = TextAIGCDataset(val_raw, tokenizer, max_length=int(dcfg.get("max_length", 512)), scaler=scaler,
                              use_surface=use_surface, augment_prob=0.0)

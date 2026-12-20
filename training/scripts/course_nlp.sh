@@ -13,7 +13,7 @@
 #   bash training/scripts/course_nlp.sh aggregate             # 汇总全部结果为 results.md
 #   bash training/scripts/course_nlp.sh all                   # data → c1–c6 → baselines → seeds → zeroshot → aggregate → pack
 #   bash training/scripts/course_nlp.sh pack                  # 打包指标 / 日志 / 运行信息 / 零样本分数，不含权重
-# 实验名：c1-cls-plain / c2-cls / c3-fusion / c4-no-cnn / c5-no-surface / c6-fusion-mtl
+# 实验名：c1-cls-plain / c2-cls / c3-fusion / c4-no-cnn / c5-no-surface / c6-fusion-mtl / f2-fusion-crop
 # 主矩阵口径（实验规范 §3.1）：1 epoch + 梯度检查点；c1 的产物目录为 c1-cls-plain-1ep，其余组不带后缀
 # 训练环境变量：EPOCHS（默认 1）、GRAD_CKPT（默认 1）、RUN_TAG（目录后缀；改了轮数必须给，如 RUN_TAG=3ep EPOCHS=3）、
 #   FORCE=1（允许覆盖已有 best.pth，仅用于实验规范 §7 的崩溃重跑）
@@ -173,7 +173,8 @@ step_eval() {
   note "" "=== [eval] ${name} ==="
   # 主结果：校准后 0.5 阈值（实验规范 §2.3）
   run_cmd "eval:${name}" "${log}" -- python -m ml.evaluation.text.eval \
-    --checkpoint "${CKPT_DIR}/${name}/best.pth" --evalset-dir "${DATA_DIR}/evalsets"
+    --checkpoint "${CKPT_DIR}/${name}/best.pth" --evalset-dir "${DATA_DIR}/evalsets" \
+    --dump-preds "${CKPT_DIR}/${name}/preds"      # 逐条预测（只含文本指纹），供错例分析与画图
   # 补充：val 上的 Youden 阈值，对照 val / test 先验差异的影响
   run_cmd "eval-youden:${name}" "${CKPT_DIR}/${name}/${name}.eval-youden.log" -- python -m ml.evaluation.text.eval \
     --checkpoint "${CKPT_DIR}/${name}/best.pth" --evalset-dir "${DATA_DIR}/evalsets" --threshold-key youden \
@@ -215,7 +216,7 @@ step_pack() {
   # 只打包指标、配置快照、运行信息、日志和零样本分数（分数文件不含原文，只有文本指纹），不含权重
   (cd "${CKPT_DIR}" && find . -maxdepth 3 -type f \( -name metrics.json -o -name 'eval-report*.json' \
     -o -name config.snapshot.yaml -o -name 'run-meta*.json' -o -name '*.log' \
-    -o -path './zeroshot/scores/*.jsonl' -o -path ./results.md \) | sort) > "${list}"
+    -o -path './zeroshot/scores/*.jsonl' -o -path './*/preds/*.jsonl' -o -path ./results.md \) | sort) > "${list}"
   tar -czf "${out}" -C "${CKPT_DIR}" -T "${list}"
   note "" "打包完成：${out}（$(wc -l < "${list}") 个文件）"
   rm -f "${list}"

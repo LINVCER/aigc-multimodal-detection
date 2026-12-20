@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import logging
 import os
@@ -50,6 +51,28 @@ def _peak_mem_gb() -> float:
     if torch.cuda.is_available() and torch.cuda.is_initialized():
         return torch.cuda.max_memory_allocated() / 1024 ** 3
     return 0.0
+
+def dump_predictions(path: str, name: str, pred: dict, samples: list, probs: np.ndarray, threshold: float) -> int:
+    """
+    逐条写出预测结果，供错例分析与画图；只写文本指纹（sha1 前 16 位，与零样本分数文件同口径），不写原文
+    @param path 输出 jsonl 路径
+    @param name 评测集名
+    @param pred predict() 的返回
+    @param samples 与 pred 同序的样本
+    @param probs 校准后的 AI 概率
+    @param threshold 判定阈值
+    @return 写出的行数
+    """
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        for s, z, p in zip(samples, pred["logits"], probs):
+            f.write(json.dumps({
+                "fp": hashlib.sha1(s.text.encode("utf-8")).hexdigest()[:16], "set": name, "label": int(s.label),
+                "augment": s.augment, "source": s.source, "scenario": s.scenario, "chars": len(s.text),
+                "logit": round(float(z), 6), "prob": round(float(p), 6), "pred": int(p >= threshold),
+            }, ensure_ascii=False) + "\n")
+    return len(samples)
+
 
 # Phase 1 验收线；未达标的项在报告里标 FAIL
 ACCEPTANCE = {
@@ -217,6 +240,8 @@ def main() -> None:
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--threshold-key", default="default_0_5", help="checkpoint.thresholds 里的键：default_0_5 / fpr_1pct / fpr_5pct / youden")
     p.add_argument("--out", default=None, help="报告路径，默认 checkpoint 同目录 eval-report.json")
+    p.add_argument("--dump-preds", default=None,
+                   help="逐条预测输出目录（每套评测集一个 <set>.jsonl，只含文本指纹不含原文），用于错例分析与画图")
     args = p.parse_args()
 
     sets: dict[str, str] = {}
@@ -250,6 +275,10 @@ def main() -> None:
                  (len(samples) + args.batch_size - 1) // args.batch_size)
         pred = predict(det, samples, device, args.batch_size, tag=name)
         report["sets"][name] = score_set(name, pred, det, threshold, samples=samples)
+        if args.dump_preds:
+            probs = apply_calibration(pred["logits"], CalibrationParams(det.temperature, det.platt_a, det.platt_b))
+            n = dump_predictions(os.path.join(args.dump_preds, f"{name}.jsonl"), name, pred, samples, probs, threshold)
+            log.info("[%s] 逐条预测 %d 行 → %s", name, n, args.dump_preds)
         m = report["sets"][name]
         log.info("%-16s n=%-6d auroc=%.4f f1=%.4f macro_f1=%.4f acc=%.4f fpr=%.3f tpr@fpr1=%.3f ece=%.4f brier=%.4f %s",
                  name, m["n"], m["auroc"], m["f1"], m["macro_f1"], m["accuracy"], m["fpr"], m["tpr_at_fpr_1pct"],

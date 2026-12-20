@@ -11,6 +11,7 @@ JSONL schema 见 ml/datasets/text/schema.py。本模块负责：
 """
 from __future__ import annotations
 
+import math
 import random
 from collections import defaultdict
 from typing import Callable, Iterable, Sequence
@@ -170,6 +171,25 @@ def online_augment(text: str, rng: random.Random, p_synonym: float = 0.15, p_shu
     return text
 
 
+def length_crop(text: str, rng: random.Random, min_chars: int = 32, max_chars: int = 600) -> str:
+    """
+    长度截断增强：取文本前缀，长度在 [min_chars, max_chars] 内按对数均匀抽取（短文本被抽中的机会更多）
+    测试集的 len64 / 128 / 256 / 512 档是截短后的文本，训练集几乎没有这么短的样本，这里补上这一分布
+    @param text 原文
+    @param rng 随机数生成器
+    @param min_chars 最短保留字数
+    @param max_chars 最长保留字数
+    @return 截断后的文本；原文不长于 min_chars 时原样返回
+    """
+    if len(text) <= min_chars:
+        return text
+    hi = min(max_chars, len(text))
+    if hi <= min_chars:
+        return text
+    keep = int(round(math.exp(rng.uniform(math.log(min_chars), math.log(hi)))))
+    return text[:max(min_chars, min(keep, hi))]
+
+
 # ---------------------------------------------------------------------------
 # Dataset / collate
 # ---------------------------------------------------------------------------
@@ -193,6 +213,8 @@ class TextAIGCDataset(Dataset):
         augment_kw: dict | None = None,
         seed: int = 42,
         precompute_surface: bool = True,
+        crop_prob: float = 0.0,
+        crop_kw: dict | None = None,
     ) -> None:
         self.samples = list(samples)
         self.tokenizer = tokenizer
@@ -202,6 +224,9 @@ class TextAIGCDataset(Dataset):
         self.augment_prob = augment_prob
         self.augment_kw = augment_kw or {}
         self.rng = random.Random(seed)
+        # 长度截断增强（默认关闭）；截断后文体特征按截断后的文本重算，与测试时的短文本口径一致
+        self.crop_prob = crop_prob
+        self.crop_kw = crop_kw or {}
         # 表层特征在原文上预计算；在线增强后的文本不重算（增强只改语义支路，f 保持原文统计——刻意如此，
         # 让模型学到"表层规律稳定、语义扰动"这一改写场景的真实分布）
         self._surface: np.ndarray | None = None
@@ -217,9 +242,17 @@ class TextAIGCDataset(Dataset):
         text = s.text
         if self.augment_prob > 0 and self.rng.random() < self.augment_prob:
             text = online_augment(text, self.rng, **self.augment_kw)
+        cropped = False
+        if self.crop_prob > 0 and self.rng.random() < self.crop_prob:   # 关闭时不消耗随机数，旧实验的随机序列不变
+            new = length_crop(text, self.rng, **self.crop_kw)
+            cropped = len(new) != len(text)
+            text = new
         enc = self.tokenizer(text, max_length=self.max_length, truncation=True, padding=False, return_tensors=None)
         if self.use_surface:
-            surf = self._surface[idx] if self._surface is not None else self.scaler.transform(extract_surface_features(text)[None])[0]
+            if self._surface is not None and not cropped:
+                surf = self._surface[idx]
+            else:
+                surf = self.scaler.transform(extract_surface_features(text)[None])[0]
         else:
             surf = np.zeros(SURFACE_DIM, np.float32)
         return {
