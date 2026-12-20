@@ -48,6 +48,7 @@
 | c4 | `course-c4-no-cnn.yaml` | c3 去掉 CNN 支路 | CNN 支路的贡献 |
 | c5 | `course-c5-no-surface.yaml` | c3 去掉文体特征支路 | 文体特征的贡献 |
 | c6 | `course-c6-fusion-mtl.yaml` | c3 + 溯源头（权重 0.3）+ SupCon（权重 0.1） | 多任务是否有助于跨模型泛化 |
+| f2 | `course-f2-fusion-crop.yaml` | c3 + 长度截断增强：训练时以 50% 概率把文本截成 32–600 字的前缀（对数均匀），文体特征按截断后的文本重算；val 不截断 | 训练时补上短文本分布，能否缓解 len64 / len128 的失效 |
 
 > 产品自身的 v0.1 与 v0.2 之间同时改了 backbone、数据增强和架构，不能直接作为消融结论。上表就是为了把这些因素拆开。
 
@@ -102,6 +103,16 @@ bash training/scripts/course_nlp.sh pack
 | `metrics.json` | val 指标与各类阈值 |
 | `eval-report.json` | 6 套评测集指标（校准后 0.5 阈值，主结果），attack 集另有 `by_augment` 细分 |
 | `eval-report.youden.json` | 同上，改用 val 上的 Youden 阈值 |
+| `preds/<评测集>.jsonl` | 逐条预测：文本指纹（sha1 前 16 位，与零样本分数同口径）、标签、攻击类型、来源、字数、logit、校准概率、判定；不含原文，随 `pack` 回传，用于错例分析和画图 |
+
+在加入逐条预测之前跑完的组没有 `preds/`，只需重跑评测，不必重训。评测是确定性的，`eval-report.json` 会被重写成相同的内容：
+
+```bash
+bash training/scripts/course_nlp.sh eval c2-cls                       # c2–c6 同理
+bash training/scripts/course_nlp.sh eval c1-cls-plain                 # 对应 c1-cls-plain-1ep
+RUN_TAG= bash training/scripts/course_nlp.sh eval c1-cls-plain        # 3 epoch 的 c1-cls-plain
+RUN_TAG=3ep bash training/scripts/course_nlp.sh eval c2-cls           # c2-cls-3ep，c3-fusion-3ep 同理
+```
 | `run-meta.json` | git commit、工作区是否有改动、GPU 型号与显存峰值、库版本（含 jieba）、种子、实际轮数、是否开梯度检查点、文体特征分词方式、训练时长 |
 | `config.snapshot.yaml` | 实际生效的配置（含覆盖后的种子、轮数、梯度检查点） |
 
