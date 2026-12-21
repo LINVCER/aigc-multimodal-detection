@@ -95,13 +95,27 @@ BACK_MATTER = re.compile(
 # 目录前占全文比例低于该值的后置标题视为目录残留，不触发正文终点
 BACK_MATTER_MIN_POS = 0.3
 # 段内短标题碎片（「第3章 …」「2.1 …」），不并入后文正文
-HEADING_LIKE = re.compile(r"^\s*(第\s*[一二三四五六七八九十百0-9]+\s*[章节篇]|\d+(\.\d+){0,3}[\s、．.]|[一二三四五六七八九十]+[、．.])")
+HEADING_LIKE = re.compile(r"^\s*(第\s*[一二三四五六七八九十百0-9]+\s*[章节篇]|\d+([.．＿_]\d+){0,3}[\s、．.]|[一二三四五六七八九十]+[、．.]"
+                          r"|\d+([.．＿_]\d+){1,3}[一-鿿]|\d{1,2}\s*[)）]\s*[一-鿿]|[a-h](?![A-Za-z])\s*[、.．)）]?\s*[一-鿿])")
 # PDF 物理行里的编号标题（老排版编号后常无空格：「2.2.2游戏教学现状」「一、研究背景」）。
 # 比 HEADING_LIKE 严：数字编号后须紧跟汉字 / 字母，避免折行到行首的「3.5%」「2019.」被当成标题
 HEADING_LINE = re.compile(
     r"^\s*(第\s*[一二三四五六七八九十百0-9]+\s*[章节篇]|[一二三四五六七八九十]+\s*[、．.]|[一二三四五六七八九十]+\s+[一-鿿]"
     r"|[（(][一二三四五六七八九十0-9]{1,3}[）)]\s*[一-鿿A-Za-z]|[①-⑳]\s*[一-鿿]"
-    r"|\d+(\.\d+){1,3}(?![\d.%])\s*[一-鿿A-Za-z]|\d+\s*[、．]\s*[一-鿿]|\d+\s+[一-鿿])")
+    r"|\d+([.．＿_]\d+){1,3}(?![\d.%])\s*[一-鿿A-Za-z]|\d+\s*[、．]\s*[一-鿿]|\d+\s+[一-鿿]"
+    # 半括号编号「3）时间片轮换调度」；小写字母列表号「b客户筛查」「a、信用评估」，后面不能紧跟字母，避免英文词开头的折行
+    r"|\d{1,2}\s*[)）]\s*[一-鿿]|[a-h](?![A-Za-z])\s*[、.．)）]?\s*[一-鿿])")
+# 图表下方的注释 / 来源行：「数据来源：根据企业财务数据整理」「注：相关内容根据D公司内部资料整理」。
+# 回流时前后断开，分类时按图表题排除，否则会粘在下一段正文开头
+NOTE_LINE = re.compile(r"^\s*[（(]?\s*(数据来源|资料来源|来源|注|备注)\s*[:：]")
+NOTE_MAX = 80
+# 一级章号：「第三章 …」「3 …」「3．…」「一、…」；「3.2 …」「（一）…」是小节，不算
+CHAPTER_NO = re.compile(r"^\s*(?:第\s*([一二三四五六七八九十百0-9]+)\s*章|(\d{1,2})(?:\s*[、．.]\s*|\s+|(?=[一-鿿]))(?![\d.．＿_])"
+                        r"|([一二三四五六七八九十]+)\s*[、．.])")
+# 中文与中英文之间的空格：PDF 原文自带（Word 里手打的「2006 年」「D 公司」）或拼片段时补出来的（「， 对」）。
+# 大模型输出里也有（「使用 Python 进行」）但两侧比例不同，留着会成为人机区分的捷径，入库时删掉；英文词之间的空格保留
+CJK_SIDE = r"[一-鿿　-〿＀-￯“”‘’—…·]"
+CJK_ADJ_SPACE = re.compile(rf"(?<={CJK_SIDE})[ \t　]+|[ \t　]+(?={CJK_SIDE})")
 # 标题可以带逗号（「7.5完善激励机制，提高人力资源管理效率」），但不会带句末标点
 HEADING_PUNCT = re.compile(r"[。；！？;!?]")
 # 着重号（字下的点）被抽成英文句点，夹在汉字 / 引号之间：「明白....“.司马迁原意.....”.」
@@ -165,6 +179,69 @@ def normalize_section(title: str) -> str:
         if pat.search(title):
             return name
     return "正文"
+
+
+_CN_DIGIT = {c: i for i, c in enumerate("零一二三四五六七八九")}
+
+
+def cn_to_int(s: str) -> int | None:
+    """
+    中文 / 阿拉伯章号转整数，只处理 1~99
+    @param s 「三」「十二」「二十」「7」
+    @return 整数；认不出返回 None
+    """
+    if s.isdigit():
+        return int(s)
+    if s == "十":
+        return 10
+    if "十" in s:
+        hi, _, lo = s.partition("十")
+        tens = _CN_DIGIT.get(hi, 1) if hi else 1
+        return tens * 10 + (_CN_DIGIT.get(lo, 0) if lo else 0)
+    return _CN_DIGIT.get(s) if len(s) == 1 else None
+
+
+def chapter_no(title: str) -> int | None:
+    """
+    取一级章号
+    @param title 标题文本
+    @return 章号；不是一级章标题时返回 None
+    """
+    m = CHAPTER_NO.match(title)
+    if not m:
+        return None
+    return cn_to_int(next(g for g in m.groups() if g))
+
+
+def heading_section(title: str, state: dict) -> str:
+    """
+    标题 → 章节标签：先按关键词归到摘要 / 引言 / 方法…；认不出时一级章标题记「第N章」，小节标题沿用当前章节。
+    原来认不出一律记「正文」，「第三章 H公司招聘存在的问题」这类具体章名全落进「正文」，按章节分层抽样失效。
+    「第N章」写法直接认；裸编号（「7 …」「四、…」）只有紧接上一章（章号 +1）才认，
+    挡住表格行「90 天 提起诉讼」和章内条目「7、淮南厉王刘长死因」
+    @param title 标题文本
+    @param state 切段状态，读写 section（当前章节标签）与 chapter（当前章号）
+    @return 新的章节标签
+    """
+    no = chapter_no(title)
+    explicit = re.match(r"\s*第", title) is not None
+    if no and (explicit or no == state.get("chapter", 0) + 1):
+        state["chapter"] = no
+    else:
+        no = None
+    name = normalize_section(title)
+    if name != "正文":
+        return name
+    return f"第{no}章" if no else state["section"]
+
+
+def normalize_spaces(text: str) -> str:
+    """
+    删掉中文字符 / 中文标点两侧的空格，英文词之间的空格保留
+    @param text 段落文本
+    @return 规整后的文本
+    """
+    return CJK_ADJ_SPACE.sub("", text)
 
 
 # ---------------------------------------------------------------------------
@@ -417,7 +494,7 @@ def reflow_lines(text: str) -> str:
         back_title = (len(s) < 40 and BACK_MATTER.match(s) is not None and not HEADING_PUNCT.search(s)
                       and (len(s) <= 12 or len(s) < 0.6 * median))
         is_title = ((SECTION_TITLE.match(s) is not None and len(s) < 40) or is_heading_line(s) or back_title
-                    or TOC_TITLE.match(s) is not None)
+                    or TOC_TITLE.match(s) is not None or (NOTE_LINE.match(s) is not None and len(s) < NOTE_MAX))
         if buf and (indented or is_title or REF_LINE_START.match(s)):
             out.append(buf)
             buf = ""
@@ -499,10 +576,12 @@ def classify(text: str, state: dict) -> tuple[str | None, str]:
     if is_table_row(text):
         # 表格数据行常以序号开头，会被当成编号标题并改掉当前章节
         return "table", state["section"]
+    if NOTE_LINE.match(text) and len(text) < NOTE_MAX:
+        return "caption", state["section"]
     # 标题不带句读：「第三章为对策部分，结合……。」是介绍论文结构的正文
     if len(text) < 30 and not HEADING_PUNCT.search(text) and \
             (SECTION_TITLE.match(text) or HEADING_LIKE.match(text) or is_heading_line(text)):
-        state["section"] = normalize_section(text)
+        state["section"] = heading_section(text, state)
         return "sectionTitle", state["section"]
     if CAPTION.search(text):
         return "caption", state["section"]
@@ -782,7 +861,7 @@ def ingest_file(path: str, meta_row: dict, args: argparse.Namespace, seen: set[s
             stat["excluded"]["ocr_noise"] += 1
             noisy += 1
             continue
-        text = mask_names(SPACED_CJK.sub("", text), names)
+        text = mask_names(normalize_spaces(SPACED_CJK.sub("", text)), names)
         if zh_ratio(text) < args.min_zh_ratio:
             stat["excluded"]["non_chinese"] += 1
             continue
@@ -934,6 +1013,30 @@ def _selftest() -> None:
     short_lines = ["本文研究组织内部的管理沟通问题，", "结合问卷调查与案例分析，", "提出改进管理沟通的对策建议。",
                    "研究发现沟通渠道单一是主要障碍。"]
     assert body_window(["封面", "学位论文", "摘 要"] + short_lines + ["第一章 绪论"] + short_lines * 5)[0] == 2
+
+    # 空格规整：中文两侧的空格删掉，英文词间保留
+    assert normalize_spaces("卒于2006 年，享年71 岁， 曾先后（God Talk）在D 公司任职， 使用LabVIEW 编程。") == \
+        "卒于2006年，享年71岁，曾先后（God Talk）在D公司任职，使用LabVIEW编程。"
+    # 图表注释行：回流时独立成段、分类时排除，不粘到下一段开头
+    noted = reflow_lines("\n".join([w + "。", "数据来源：根据企业财务数据整理", "从表3-3中的数据变化我们可以得出，" + w + "。"]))
+    assert "数据来源：根据企业财务数据整理" in noted.split("\n\n"), noted
+    for note in ("数据来源：根据企业财务数据整理", "注：相关内容根据D公司内部资料整理", "（资料来源：国家统计局）"):
+        assert classify(note, {"section": "正文"})[0] == "caption", note
+    # OCR 把编号里的点识别成下划线、小写字母列表号：都要当标题，不并进下一段
+    assert is_heading_line("3＿2.1产品销售的盈利能力") and is_heading_line("b客户筛查")
+    assert classify("3＿2.1产品销售的盈利能力", {"section": "正文"})[0] == "sectionTitle"
+    assert not is_heading_line("app用户规模持续增长")
+    # 章节标签：认不出关键词的一级章记「第N章」，小节沿用所在章
+    st_ = {"section": "引言"}
+    assert classify("第三章 H公司招聘存在的问题", st_) == ("sectionTitle", "第3章")
+    assert classify("3.2 招聘渠道单一", st_) == ("sectionTitle", "第3章")
+    assert classify("四、对策建议", st_) == ("sectionTitle", "第4章")
+    assert classify("5 案例公司概况", st_) == ("sectionTitle", "第5章")
+    # 不接上一章的裸编号不算新章：表格行、章内条目沿用当前章
+    assert classify("90 天 提起诉讼或申请仲裁", st_) == ("sectionTitle", "第5章")
+    assert classify("7、淮南厉王刘长死因", st_) == ("sectionTitle", "第5章")
+    assert is_heading_line("3）时间片轮换调度")
+    assert cn_to_int("十二") == 12 and cn_to_int("二十") == 20 and chapter_no("3.2 渠道") is None
 
     # 段落完整性：续接段去掉开头半句，段尾截到句末
     assert trim_partial("的现实意义。本文由此展开分析。后面还有半句没写完", True) == "本文由此展开分析。"
