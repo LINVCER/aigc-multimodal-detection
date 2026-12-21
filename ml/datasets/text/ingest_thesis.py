@@ -46,7 +46,8 @@ import statistics
 from collections import Counter, defaultdict
 
 from ml.datasets.text.build_dataset import clean_text
-from ml.datasets.text.schema import MAX_CHARS, MIN_CHARS, SCENARIOS, TextSample, content_hash, write_jsonl
+from ml.datasets.text.schema import (MAX_CHARS, MIN_CHARS, SCENARIOS, TextSample, content_hash, normalize_spaces,
+                                     write_jsonl)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s | %(message)s")
 log = logging.getLogger("ingest_thesis")
@@ -112,10 +113,6 @@ NOTE_MAX = 80
 # 一级章号：「第三章 …」「3 …」「3．…」「一、…」；「3.2 …」「（一）…」是小节，不算
 CHAPTER_NO = re.compile(r"^\s*(?:第\s*([一二三四五六七八九十百0-9]+)\s*章|(\d{1,2})(?:\s*[、．.]\s*|\s+|(?=[一-鿿]))(?![\d.．＿_])"
                         r"|([一二三四五六七八九十]+)\s*[、．.])")
-# 中文与中英文之间的空格：PDF 原文自带（Word 里手打的「2006 年」「D 公司」）或拼片段时补出来的（「， 对」）。
-# 大模型输出里也有（「使用 Python 进行」）但两侧比例不同，留着会成为人机区分的捷径，入库时删掉；英文词之间的空格保留
-CJK_SIDE = r"[一-鿿　-〿＀-￯“”‘’—…·]"
-CJK_ADJ_SPACE = re.compile(rf"(?<={CJK_SIDE})[ \t　]+|[ \t　]+(?={CJK_SIDE})")
 # 标题可以带逗号（「7.5完善激励机制，提高人力资源管理效率」），但不会带句末标点
 HEADING_PUNCT = re.compile(r"[。；！？;!?]")
 # 着重号（字下的点）被抽成英文句点，夹在汉字 / 引号之间：「明白....“.司马迁原意.....”.」
@@ -233,15 +230,6 @@ def heading_section(title: str, state: dict) -> str:
     if name != "正文":
         return name
     return f"第{no}章" if no else state["section"]
-
-
-def normalize_spaces(text: str) -> str:
-    """
-    删掉中文字符 / 中文标点两侧的空格，英文词之间的空格保留
-    @param text 段落文本
-    @return 规整后的文本
-    """
-    return CJK_ADJ_SPACE.sub("", text)
 
 
 # ---------------------------------------------------------------------------

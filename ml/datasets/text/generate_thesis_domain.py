@@ -35,7 +35,7 @@ from collections import Counter
 
 from ml.common.constants import MAX_CHARS, MIN_CHARS
 from ml.datasets.text.llm_pool import CircuitOpen, bounded_map
-from ml.datasets.text.schema import SCENARIOS, TextSample, content_hash, iter_jsonl, normalize_source
+from ml.datasets.text.schema import SCENARIOS, TextSample, content_hash, iter_jsonl, normalize_source, normalize_spaces
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s | %(message)s")
 log = logging.getLogger("generate_thesis")
@@ -72,7 +72,7 @@ SEED_COPY_CHARS = 20
 def clean_generated(text: str, seed: str) -> tuple[str | None, str]:
     """
     清洗并校验一条生成结果，返回 (正文, 不合格原因)；正文为 None 表示丢弃。
-    去掉开头套话、小标题、结尾客套话和 Markdown 标记，多段合并成一段（真人样本是单段），截到最后一个完整句；
+    去掉开头套话、小标题、结尾客套话和 Markdown 标记，多段合并成一段（真人样本是单段），中文两侧空格按人写入库同一规则删掉，截到最后一个完整句；
     拒绝：拒答、列表体、照抄种子、中文占比低、截完过短。
     """
     text = (text or "").strip()
@@ -89,7 +89,8 @@ def clean_generated(text: str, seed: str) -> tuple[str | None, str]:
     while lines and _POSTSCRIPT.match(lines[-1]):
         lines.pop()
     text = "".join(lines).replace("**", "").replace("__", "")
-    text = re.sub(r"\s+", "", text) if not _LATIN.search(text) else re.sub(r"\s{2,}", " ", text)
+    # 不含英文字母时空白全删；含英文时英文词间留一个空格，中文两侧空格与人写入库同口径删掉（否则空格成捷径）
+    text = re.sub(r"\s+", "", text) if not _LATIN.search(text) else normalize_spaces(re.sub(r"\s+", " ", text))
     if len(text) > MAX_CHARS:
         text = text[:MAX_CHARS]
     ends = list(_SENT_END.finditer(text))
@@ -274,6 +275,9 @@ def _selftest() -> None:
          None, "non_chinese"),
         ("现有方法无法提供可靠估计，" + body, "现有方法无法提供可靠估计，" + body, ""),
         ("基于BERT与LSTM的模型在GPU上训练，" + body, "基于BERT与LSTM的模型在GPU上训练，" + body, ""),
+        # 大模型常在中英文之间加空格，按人写入库同一规则删掉；英文词之间的空格保留
+        ("基于 BERT 与 LSTM 的模型在 GPU 上训练， " + body, "基于BERT与LSTM的模型在GPU上训练，" + body, ""),
+        ("采用 deep learning 方法，" + body, "采用deep learning方法，" + body, ""),
         ("本研究很重要。", None, "too_short"),
     ]
     for raw, want, reason in cases:

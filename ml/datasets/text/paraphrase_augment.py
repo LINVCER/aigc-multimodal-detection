@@ -53,7 +53,7 @@ from collections import Counter, defaultdict
 
 from ml.datasets.text.generate_thesis_domain import _PREAMBLE, _REFUSAL, clean_generated
 from ml.datasets.text.llm_pool import CircuitOpen, bounded_map
-from ml.datasets.text.schema import TextSample, content_hash, iter_jsonl, normalize_source, write_jsonl
+from ml.datasets.text.schema import TextSample, content_hash, iter_jsonl, normalize_source, normalize_spaces, write_jsonl
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s | %(message)s")
 log = logging.getLogger("paraphrase")
@@ -190,7 +190,7 @@ def check_rewrite(orig: str, raw: str, kind: str) -> tuple[str | None, str]:
 
 def clean_sentence(raw: str) -> str | None:
     """混写用的单句改写：去套话和引号，必须是一句完整的话，否则返回 None。"""
-    out = _PREAMBLE.sub("", (raw or "").strip()).strip("「」“”\"' ")
+    out = normalize_spaces(_PREAMBLE.sub("", (raw or "").strip()).strip("「」“”\"' "))
     if not out or "\n" in out or _REFUSAL.search(out) or len(out) < 4:
         return None
     if out[-1] not in "。！？!?；;":
@@ -427,6 +427,9 @@ class _ScriptedEngine:
 def _selftest() -> None:
     """离线自测：各档校验、递归对抗、续跑按 (doc_id, augment) 补齐、混写可复现、接口故障计数。"""
     import tempfile
+
+    # 混写单句：中文两侧空格与人写入库同口径删掉
+    assert clean_sentence("使用 Python 进行 数据分析") == "使用Python进行数据分析。"
 
     sents = ["本研究提出了一种新的交通流量预测方法。", "实验结果表明该方法在多个数据集上表现稳定。",
              "我们进一步分析了不同参数对结果的影响。", "此外还讨论了方法在实际部署中的局限。",

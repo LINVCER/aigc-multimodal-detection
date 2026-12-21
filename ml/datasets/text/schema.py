@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Iterable, Iterator
 
@@ -156,6 +157,22 @@ def content_hash(text: str) -> str:
     """精确去重用：去空白、全角半角统一后的 sha1。"""
     norm = "".join(text.split()).replace("，", ",").replace("。", ".").lower()
     return hashlib.sha1(norm.encode("utf-8")).hexdigest()
+
+
+# 中文字符 / 中文标点两侧的空格：PDF 抽取（Word 中西文自动间距、手打的「2006 年」「D 公司」）和大模型输出
+# （「使用 Python 进行」）里都有，但两侧比例差得多，留着会成为人机区分的捷径。
+# 人写入库（ingest_thesis）与生成 / 改写清洗（generate_thesis_domain、paraphrase_augment）统一调用 normalize_spaces
+CJK_SIDE = r"[一-鿿\u3000-\u303f\uff00-\uffef“”‘’—…·]"
+CJK_ADJ_SPACE = re.compile(rf"(?<={CJK_SIDE})[ \t\u3000]+|[ \t\u3000]+(?={CJK_SIDE})")
+
+
+def normalize_spaces(text: str) -> str:
+    """
+    删掉中文字符 / 中文标点两侧的空格，英文词之间的空格保留；人写与 AI 两侧共用，口径一致
+    @param text 段落文本
+    @return 规整后的文本
+    """
+    return CJK_ADJ_SPACE.sub("", text)
 
 
 # ---------------------------------------------------------------------------
