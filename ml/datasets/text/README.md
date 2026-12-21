@@ -45,7 +45,7 @@ python -m ml.datasets.text.build_evalsets --data ml/datasets/text/data
 | CHEAT | ChatGPT 学术摘要（含 polish / fusion 子集） | 研究用 | **默认只进 test**（`--cheat-into-train` 需商业授权） |
 | 自建 `raw/custom/*.jsonl` | 6 场景 × 多家 LLM | 自建 | 训练（真场景标签只能来自这里） |
 
-人写语料红线：2020 年前或人工核验；PII（手机 / 邮箱 / 身份证 / 学号）在 `build_dataset.clean_text` 里统一打码。
+人写语料红线：2020 年前或人工核验；PII（手机 / 邮箱 / 身份证 / 学号）在 `build_dataset.clean_text` 里统一打码；中文两侧空格由 `schema.normalize_spaces` 删除，人写入库与生成 / 改写清洗共用一份规则，避免空格成为人机捷径。
 
 ## 场景标签的诚实说明
 
