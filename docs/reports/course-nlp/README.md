@@ -51,10 +51,12 @@
 | c6 | `course-c6-fusion-mtl.yaml` | c3 + 溯源头（权重 0.3）+ SupCon（权重 0.1） | 多任务是否有助于跨模型泛化 |
 | f2 | `course-f2-fusion-crop.yaml` | c3 + 长度截断增强：训练时以 50% 概率把文本截成 32–600 字的前缀（对数均匀），文体特征按截断后的文本重算；val 不截断 | 训练时补上短文本分布，能否缓解 len64 / len128 的失效 |
 | f3 | 无（后处理 `ml/experiments/course_nlp/lencal.py`） | 不训练：把 val 截成 32–768 字的 10 个长度档，每档抽成 1:1 后单独拟合温度 + Platt，推理时按字数选档，阈值 0.5 | 短文本失效是不是阈值问题；`eval` 时对每个模型自动执行 |
-| f4a | 待实现 | 把 c3 的骨干换成 Qwen2.5-7B + LoRA（4bit 量化），语义表示取最后一层 | 换成大模型底座本身能带来多少提升 |
-| f4b | 待实现 | 在 f4a 基础上改读中间层：训练前只用训练集做加噪验证选出层窗口，取窗口内各层的平均 | 中间层能否提高抗攻击能力 |
-| f4c（可选） | 待实现 | 在 f4b 基础上去掉 CNN 和文体特征支路 | 融合头换到大模型上是否仍有增益 |
-| f5 | 无（后处理，待实现） | 不训练：整篇做一次前向，按句末标点切句，用同一个分类头给每句打分后取最大值；在 val 上重新校准 | 混写文本能否靠逐句打分检出 |
+| f4a | `course-f4a-qwen-fusion.yaml` | 把 c3 的骨干换成 Qwen2.5-7B + LoRA（4bit 量化），语义表示取最后一层 | 换成大模型底座本身能带来多少提升 |
+| f4b | `course-f4b-qwen-mid.yaml` | 在 f4a 基础上改读中间层：训练前只用训练集做加噪验证选出层窗口，取窗口内各层的平均 | 中间层能否提高抗攻击能力 |
+| f4c（可选） | `course-f4c-qwen-mid-cls.yaml` | 在 f4b 基础上去掉 CNN 和文体特征支路 | 融合头换到大模型上是否仍有增益 |
+| f5 | 无（后处理 `ml/experiments/course_nlp/mil.py`） | 不训练：整篇做一次前向，按句末标点切句，用同一个分类头给每句打分后取最大值；在 val 上重新校准 | 混写文本能否靠逐句打分检出；`eval` 时对每个 f4 模型自动执行 |
+
+f4、f5 已实现，还没在 DetectRL-ZH 上运行。运行顺序见 §4 的"方法③"一节。
 
 > 产品自身的 v0.1 与 v0.2 之间同时改了 backbone、数据增强和架构，不能直接作为消融结论。上表就是为了把这些因素拆开。
 
@@ -93,11 +95,50 @@ bash training/scripts/course_nlp.sh aggregate
 bash training/scripts/course_nlp.sh pack
 ```
 
+### 方法③（f4 / f5）
+
+需要 24 GB 显存，4090 即可。
+
+- 首次运行会从 Hub 下载 Qwen2.5-7B，约 15 GB；国内网络可先设 `export HF_ENDPOINT=https://hf-mirror.com`；
+- f4 不在 `all` 里，按下面的顺序单独执行；
+- 口径见实验规范 §3.2、§5.4。
+
+```bash
+bash training/scripts/course_nlp.sh smoke-f4   # f4a 和占位窗口的 f4b 各训 2 步，再在小样本上跑 eval / lencal / MIL；看日志里的 peak_mem
+bash training/scripts/course_nlp.sh lenstats   # 训练集 token 长度分布；p95 ≤ 384 时可改最大长度，必须在后面任何一步之前改完并提交
+bash training/scripts/course_nlp.sh layersel   # f4b 选层（只用训练集），结束时打印 pool_layers
+bash training/scripts/course_nlp.sh sweep      # f4a 扫参 9 组（只看 val），可断点续跑，结束时打印选中的 lr / r / alpha
+```
+
+然后把结果写回配置：
+
+- `layersel/layersel.json` 的 `pool_layers` 写进 f4b、f4c；
+- `sweep-f4a/sweep-summary.md` 选出的 `lr`、`r`、`alpha` 写进 f4a、f4b、f4c。
+
+可以直接在 GPU 机上改，也可以先 `pack` 回传，由本地改好再推送。无论哪种，**改完都要先提交，再开始训练**。否则 `run-meta.json` 里的 `git_dirty` 为 true，结果不计入报告（实验规范 §6）。
+
+```bash
+bash training/scripts/course_nlp.sh train f4a-qwen-fusion && bash training/scripts/course_nlp.sh eval f4a-qwen-fusion
+bash training/scripts/course_nlp.sh train f4b-qwen-mid    && bash training/scripts/course_nlp.sh eval f4b-qwen-mid
+# 第一个种子跑完、确认耗时后，再补 f4a、f4b 的种子 43、44（实验规范 §4）；f4c 可选，单种子
+bash training/scripts/course_nlp.sh train f4a-qwen-fusion 43 && bash training/scripts/course_nlp.sh eval f4a-qwen-fusion 43
+```
+
+- `train f4*` 训练前会核对：扫参结果、选层窗口和最大长度是否都已写进配置。没写就直接退出；
+- `eval f4*` 除了 0.5 阈值、Youden 阈值和 f3，还会跑 f5-mil，并把每篇的整篇 logit 与 `preds/` 对照；
+- checkpoint 只存 LoRA 和各个头（几百 MB），评测时从 Hub 缓存重建底座。
+
 ### 耗时（粗估，未实测）
 
-- A100 上单组训练约 20–40 分钟，10 次训练共 3.5–7 小时。
-- 零样本打分约 0.5–1 小时。
-- 显存不足时调小 `ZS_BATCH`。
+- c / b / z 系列：
+  - A100 上单组训练约 20–40 分钟，10 次训练共 3.5–7 小时；
+  - 零样本打分约 0.5–1 小时；
+  - 显存不足时调小 `ZS_BATCH`。
+- f4 系列，按 4090 估算，A100 约快一半：
+  - 每组训练 2–3 小时，评测（4 种口径）1–1.5 小时；
+  - 扫参 9 组共约 4–5 小时，选层约 15 分钟；
+  - f4a、f4b 各 3 个种子，加上 f4c，合计约 30 小时；
+  - 先跑完 f4a 的第一个种子，用实测耗时再排后面的计划。
 
 ### 产物
 
@@ -111,6 +152,15 @@ bash training/scripts/course_nlp.sh pack
 | `eval-report.youden.json` | 同上，改用 val 上的 Youden 阈值 |
 | `eval-report.lencal.json` | f3 长度分档校准后的结果，`buckets` 字段记录各档参数和样本量；另有 `run-meta.lencal.json` |
 | `preds/<评测集>.jsonl` | 逐条预测：文本指纹（sha1 前 16 位，与零样本分数同口径）、标签、攻击类型、来源、字数、logit、校准概率、判定；不含原文，随 `pack` 回传，用于错例分析和画图 |
+| `run-meta.json` | git commit、工作区是否有改动、GPU 型号与显存峰值、库版本（含 jieba；f4 另记 peft、bitsandbytes）、种子、实际轮数、是否开梯度检查点、文体特征分词方式、训练时长；f4 另记 LoRA 结构与选层窗口 |
+| `config.snapshot.yaml` | 实际生效的配置（含覆盖后的种子、轮数、梯度检查点） |
+| `eval-report.mil.json` / `eval-report.mil-youden.json` | 仅 f4：f5-mil 的结果（val 上重新校准后的 0.5 阈值 / val Youden 阈值），`sentences` 字段记录各评测集的平均句数；另有 `run-meta.mil.json` |
+| `preds-mil/<评测集>.jsonl` | 仅 f4：MIL 逐条预测，包括文本指纹、句数、得分最高的句子序号、整篇 logit、MIL logit、校准概率、判定；不含原文 |
+
+f4 的准备步骤另有两个目录：
+
+- `layersel/`：`layersel.json` 记录各层的加噪 / 干净 AUROC、L\* 和窗口；`lenstats.json` 记录 token 长度分布；
+- `sweep-f4a/`：9 组扫参各自的训练产物（不含权重回传），以及 `sweep-summary.json`、`sweep-summary.md`。
 
 在加入逐条预测和 f3 之前跑完的组，没有 `preds/` 和 `eval-report.lencal.json`，只需重跑评测，不必重训。每组约 6–10 分钟，其中 f3 要对 val 的各长度档做推理。评测是确定性的，`eval-report.json` 会被重写成相同的内容：
 
@@ -120,8 +170,6 @@ bash training/scripts/course_nlp.sh eval c1-cls-plain                 # 对应 c
 RUN_TAG= bash training/scripts/course_nlp.sh eval c1-cls-plain        # 3 epoch 的 c1-cls-plain
 RUN_TAG=3ep bash training/scripts/course_nlp.sh eval c2-cls           # c2-cls-3ep，c3-fusion-3ep 同理
 ```
-| `run-meta.json` | git commit、工作区是否有改动、GPU 型号与显存峰值、库版本（含 jieba）、种子、实际轮数、是否开梯度检查点、文体特征分词方式、训练时长 |
-| `config.snapshot.yaml` | 实际生效的配置（含覆盖后的种子、轮数、梯度检查点） |
 
 零样本方法的产出写在 `ml/checkpoints/text/course/zeroshot/`：
 
@@ -133,13 +181,15 @@ RUN_TAG=3ep bash training/scripts/course_nlp.sh eval c2-cls           # c2-cls-3
 
 日志写到 `ml/checkpoints/text/course/` 下，每组实验的日志落在自己的产物目录里（实验规范 §6）：
 
-- `<exp>/<exp>.train.log`、`<exp>/<exp>.eval.log`、`<exp>/<exp>.eval-youden.log`
+- `<exp>/<exp>.train.log`、`<exp>/<exp>.eval.log`、`<exp>/<exp>.eval-youden.log`、`<exp>/<exp>.lencal.log`；f4 另有 `<exp>/<exp>.mil.log`
+- `layersel/layersel.log`、`layersel/lenstats.log`、`sweep-f4a/<组>/<组>.train.log`
+- `run-smoke.log`、`run-smoke-f4.log`：冒烟的总日志，不写进 `run-all.log`
 - `zeroshot.score.log`、`zeroshot.eval.log`、`baselines.log`
 - `run-all.log`：总日志，逐条记录命令的开始 / 结束时间、耗时、退出码；命令失败时附错误摘要并中止，不会继续下一组
 
 b 系列产出写在 `ml/checkpoints/text/course/b*/`，文件与 c 系列相同，只是没有权重；`metrics.json` 额外记录 C 网格搜索的结果。
 
-`pack` 打包指标、配置快照、运行信息、日志、零样本分数和 `results.md`，**不含权重**。产物为 `course-results-<时间>.tar.gz`，回传它即可。
+`pack` 打包指标、配置快照、运行信息、日志、零样本分数、`results.md`，以及 f4 的选层 / 长度统计 / 扫参汇总和 MIL 逐条预测，**不含权重**。产物为 `course-results-<时间>.tar.gz`，回传它即可。
 
 ### 本地生成正式结果表
 
@@ -154,8 +204,13 @@ python -m ml.experiments.course_nlp.aggregate --root <解压目录> --out docs/r
 - 全测试集 Macro-F1（6 套评测集的混淆矩阵相加，与官方榜单口径一致）
 - 各评测集的 Macro-F1 和 AUROC
 - Youden 阈值下的结果
+- f3 长度分档校准后的结果
+- f5-mil 的结果（只有 f4），包括：
+  - Macro-F1、AUROC 和 Youden 阈值下的结果；
+  - 攻击细分；
+  - 各评测集人类 FPR 在主结果和 MIL 下的对照
 - 攻击细分
-- 按实验规范 §4 做的显著性判定
+- 按实验规范 §4 做的显著性判定；方法③另按 f4a 对照 c3、f4b 对照 f4a 各判一次
 - 运行信息
 
 ## 5. 为课程实验修复的训练链路问题
@@ -224,6 +279,43 @@ python -m ml.experiments.course_nlp.demo.server \
 
 用的是随机初始化的 tiny 模型，指标没有意义，只证明链路能跑通。
 
+### 方法③（f4 / f5）的本地验证（2026-12-23）
+
+验证环境：
+
+- 模型：随机初始化的 6 层小 Qwen2，配 Qwen2.5 的分词器；
+- 数据：用代理实验的 HC3-Chinese 数据拼成替身数据，包括 train、val 和 6 套评测集，attack 集带三种 `augment` 标记。数据只放在本机，不入库；
+- 库版本：两套都跑过。一套与 GPU 机锁定的版本一致（transformers 4.46.3、peft 0.13.2、accelerate 1.1.1），另一套较新（transformers 4.57、peft 0.22）；
+- 不量化，优化器用 AdamW。
+
+以下各项都已通过：
+
+- **模型**：
+  - 用整篇区间做逐句打分，结果与整篇前向一致，差小于 1e-6；
+  - 钩子取到的中间层输出与 `output_hidden_states` 完全一致；f4b 只加载窗口上沿以下的层；
+  - 单条前向与批内前向一致，说明填充不影响结果；
+  - 开梯度检查点时，梯度能传到 LoRA，底座参数没有梯度；
+  - checkpoint 不含底座权重，重载后输出完全一致。
+- **脚本**：
+  - 切句与 token 对齐正确：右引号、右括号并入前一句，截断后的句子会丢弃；
+  - 分层抽样正确；
+  - 选层用的训练集采样与 `train.py` 完全相同；
+  - 换字比例正确，字池为 3,755 个字。
+- **链路**：`course_nlp.sh` 的以下子命令都实际跑过：
+  - `smoke-f4`、`lenstats`、`layersel`、`sweep`；
+  - f4 训练前核对：扫参结果没写回配置时拒绝训练；`layersel` 已有结果时拒绝覆盖；
+  - `train` / `eval` f4a、f4b、f4c，含多种子。f5-mil 得到的整篇 logit 与 `eval` 的逐条预测差为 0；
+  - `aggregate`，含 MIL 各表和 f4 成对判定；
+  - `pack`。
+- **c 系列回归**：用小 BERT 和 c3 配置，保留 R-Drop、EMA、FGM、在线增强和训练末的 test 评估，新旧代码各跑一次。以下产物完全一致：
+  - `metrics.json`；
+  - 权重，最大差为 0；
+  - 校准参数；
+  - `eval-report.json`；
+  - 逐条预测。
+
+本地没有 CUDA，4bit 量化和分页 8bit 优化器无法验证，由 GPU 上的 `smoke-f4` 覆盖。
+
 ## 7. 后续计划
 
 1. **已完成**：
@@ -240,12 +332,16 @@ python -m ml.experiments.course_nlp.demo.server \
      - f4b：语义表示改用中间层，层由加噪验证选出；
      - f5：推理时加句级 MIL。
    - f1 降为可选：原计划把零样本分数作为第四路输入。但它和统计支路是同一类信号，而代理实验里统计支路一遇到攻击效果就反转。
-   - 实现顺序：
-     1. 选层脚本；
-     2. f4 底座和配置，接入 `course_nlp.sh`；
-     3. f5 后处理；
-     4. 结果汇总。
-   - 先用 f4a 跑一个种子，确认链路能跑通、测出耗时，再安排 3 个种子。
+   - 代码已完成（2026-12-23）：选层、f4 底座和配置、`course_nlp.sh` 接入、f5 后处理、结果汇总。本地验证见 §6。
+   - GPU 上的顺序：
+     1. `smoke-f4`；
+     2. `lenstats`，定最大长度；
+     3. `layersel`；
+     4. `sweep`；
+     5. 写回配置并提交；
+     6. f4a 跑一个种子，测出耗时后再安排 3 个种子和 f4b。
+
+     命令见 §4。
    - 开跑前先查清 DetectRL-ZH 的形近字攻击是普通汉字替换，还是 Unicode 兼容字符，再决定纠错还原要不要作为附加实验。
 4. **分析与报告**：
    - 图表：主结果表、长度曲线、攻击细分、混淆矩阵、token 概率热力图、特征分布
