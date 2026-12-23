@@ -42,8 +42,10 @@ DEFAULT_BASELINE = "c1-cls-plain-1ep"
 DEFAULT_SEED = 42
 MIN_DELTA = 0.005          # 实验规范 §4：Macro-F1 差值至少 0.005 才可能算提升
 SEEDED_PREFIXES = ("c", "f")   # 有训练随机性、需要多种子的系列；b / z 是确定性的
-# 实验规范 §4：方法③的两组关键对比各有自己的对照组（f4a 对照 c3，f4b 对照 f4a）
-F4_PAIRS = (("f4a-qwen-fusion", "c3-fusion"), ("f4b-qwen-mid", "f4a-qwen-fusion"))
+# 实验规范 §3.1、§4：方法③的关键对比，每对为（实验组, 对照组）。
+# c3b 对照 c3 看 EMA 滞后的影响；f4a 以对照 c3b 的结果为准，对照 c3 的只作参考；f4b 对照 f4a
+F4_PAIRS = (("c3b-fusion-noema", "c3-fusion"), ("f4a-qwen-fusion", "c3b-fusion-noema"),
+            ("f4a-qwen-fusion", "c3-fusion"), ("f4b-qwen-mid", "f4a-qwen-fusion"))
 _RUN_RE = re.compile(r"^(?P<code>.+?)(?:-s(?P<seed>\d+))?$")
 
 
@@ -388,7 +390,7 @@ def render(root: str, baseline: str = DEFAULT_BASELINE) -> str:
         attack_table(runs, codes),
         "", f"## 7. 显著性判定（相对 {baseline}，实验规范 §4）", "",
         significance_table(runs, codes, baseline),
-        "", "方法③的关键对比（f4a 对照 c3，f4b 对照 f4a）：", "",
+        "", "方法③的关键对比（c3b 对照 c3 看 EMA 的影响；f4a 以对照 c3b 为准，对照 c3 仅供参考；f4b 对照 f4a）：", "",
         f4_pairs_section(runs, codes),
         "", "## 8. 运行信息", "",
         runinfo_table(runs), "",
