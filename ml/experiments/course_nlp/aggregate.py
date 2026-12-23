@@ -7,12 +7,13 @@
 run 目录名形如 c3-fusion 或 c3-fusion-s43（-s 后为种子）。
 
 生成内容：
-1. 主结果：全测试集 Macro-F1（官方口径，6 套评测集混淆矩阵相加）+ 各评测集 Macro-F1
-2. 各评测集 AUROC（不依赖阈值）
-3. Youden 阈值下的 Macro-F1（c / f / b；z 系列主结果即 Youden）
+0. 分组口径：主矩阵（1 epoch）/ 3 epoch 补充组 / 缺 jieba 的口径对照 / f 系列 / b 系列 / z 系列
+1. 每组内：全测试集 Macro-F1（官方口径，6 套评测集混淆矩阵相加）+ 各评测集 Macro-F1
+2. 每组内：各评测集 AUROC（不依赖阈值）
+3. 每组内：Youden 阈值下的 Macro-F1（c / f / b；z 系列主结果即 Youden）
 4. f3-lencal 长度分档校准后的 Macro-F1（后处理，作用于各微调模型）
-5. 攻击细分：三种攻击下 AI 的召回，以及人类样本的 FPR
-6. 显著性判定：多种子实验相对对照组（默认 c1-cls-plain-1ep）的差值，按实验规范 §4 判"提升 / 持平 / 下降"
+5. 每组内：攻击细分（三种攻击下 AI 的召回，以及人类样本的 FPR）
+6. 主矩阵内：显著性判定（多种子实验相对对照组，默认 c1-cls-plain-1ep），按实验规范 §4 判"提升 / 持平 / 下降"
 7. 运行信息：commit、GPU、显存峰值、耗时
 
 用法::
@@ -42,6 +43,38 @@ DEFAULT_SEED = 42
 MIN_DELTA = 0.005          # 实验规范 §4：Macro-F1 差值至少 0.005 才可能算提升
 SEEDED_PREFIXES = ("c", "f")   # 有训练随机性、需要多种子的系列；b / z 是确定性的
 _RUN_RE = re.compile(r"^(?P<code>.+?)(?:-s(?P<seed>\d+))?$")
+
+# 分组口径（实验规范 §3.1）：主矩阵内部才允许互相比较，3 epoch 组只回答"轮数增加会怎样"
+GROUP_ORDER = ("main", "supplement", "nojieba", "fusion", "baseline", "zeroshot")
+GROUP_TITLES = {
+    "main": "主矩阵（1 epoch）",
+    "supplement": "补充组（3 epoch，只回答训练轮数）",
+    "nojieba": "口径对照（训练时缺 jieba 的历史产物）",
+    "fusion": "第二阶段改进（f 系列）",
+    "baseline": "传统基线（b 系列，CPU）",
+    "zeroshot": "零样本（z 系列）",
+}
+GROUP_NOTES = {
+    "main": "主矩阵为 c1-cls-plain-1ep / c2-cls / c3-fusion / c4-no-cnn / c5-no-surface / c6-fusion-mtl，"
+            "同为 1 epoch、同开梯度检查点。全部消融结论与显著性判定只看本节内部；只有 c1 与 c3 有 42/43/44 三个种子，"
+            "其余为单种子并标 †。c1 / c2（cls_only）与 c5（use_surface=false）不走文体支路，训练时缺 jieba 不影响结果；"
+            "c3 / c4 / c6 与 f2 是装有 jieba 0.42.1 的重跑产物。",
+    "supplement": "只回答\"训练轮数从 1 增到 3 会怎样\"，不得与主矩阵混比。这批产物全部来自 commit 013ec45，"
+                  "其中 c3 / c4 / c6 训练时还缺 jieba，轮数与分词方式同时变化（c2 / c5 不走文体支路，不受分词影响），"
+                  "因此只能整体对照，不能把差异归因到轮数。",
+    "nojieba": "运行时未安装 jieba，文体特征静默退化为字级统计（维度不变、数值不同），只说明口径差异。",
+    "fusion": "改进方法，训练口径与主矩阵相同（1 epoch），但不参与消融结论。",
+    "baseline": "确定性方法，无训练随机性，只跑一次，不需要 †。",
+    "zeroshot": "输出无界分数，主结果即 val 上的 Youden 阈值（实验规范 §2.3）。",
+}
+GROUP_PURPOSE = {
+    "main": "消融结论与显著性判定的唯一比较范围",
+    "supplement": "轮数补充对照，不与主矩阵混比",
+    "nojieba": "口径差异说明，不计入主矩阵",
+    "fusion": "改进方法对照",
+    "baseline": "外部参照",
+    "zeroshot": "外部参照",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -100,6 +133,37 @@ def code_sort_key(code: str) -> tuple:
     """
     num = re.match(r"^[a-z](\d+)", code)
     return PREFIX_ORDER.get(code[:1], 9), int(num.group(1)) if num else 0, code
+
+
+def group_of(run: dict) -> str:
+    """
+    实验所属分组：b / z 按前缀，缺 jieba 的产物单独成组，其余按 run-meta 记录的轮数分主矩阵与补充组
+    @param run discover_runs 的单个元素
+    @return GROUP_ORDER 中的分组键
+    """
+    code = run["code"]
+    prefix = code[:1]
+    if prefix == "b":
+        return "baseline"
+    if prefix == "z":
+        return "zeroshot"
+    if code.endswith("-nojieba"):
+        return "nojieba"
+    if prefix == "f":
+        return "fusion"
+    return "supplement" if int(run["meta"].get("epochs") or 1) > 1 else "main"
+
+
+def group_runs(runs: list[dict]) -> dict[str, list[dict]]:
+    """
+    按分组口径切开运行列表
+    @param runs 全部运行
+    @return {分组键: [运行...]}，键顺序与 GROUP_ORDER 一致
+    """
+    out: dict[str, list[dict]] = {k: [] for k in GROUP_ORDER}
+    for r in runs:
+        out[group_of(r)].append(r)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -296,7 +360,7 @@ def runinfo_table(runs: list[dict]) -> str:
 
 def render(root: str, baseline: str = DEFAULT_BASELINE) -> str:
     """
-    生成完整 results.md 文本
+    生成完整 results.md 文本：先按口径分组，再在每组内出各节表
     @param root 产物根目录
     @param baseline 显著性判定的对照组编号
     @return markdown 文本
@@ -305,36 +369,63 @@ def render(root: str, baseline: str = DEFAULT_BASELINE) -> str:
     if not runs:
         raise SystemExit(f"{root} 下没有找到任何 eval-report.json")
     codes = sorted({r["code"] for r in runs}, key=code_sort_key)
+    grouped = group_runs(runs)
     dirty = [r["name"] for r in runs if r["meta"].get("git_dirty")]
     parts = [
         "# 课程实验结果汇总（DetectRL-ZH）",
         "",
         f"> 由 `ml/experiments/course_nlp/aggregate.py` 自动生成，**请勿手改**。生成时间 {time.strftime('%Y-%m-%d %H:%M')}，"
         f"共 {len(runs)} 次运行、{len(codes)} 个编号。",
-        "> 记法：多种子写\"均值 ± 标准差\"；† 表示需要多种子但只跑了 1 个，不能据此下\"优于\"结论（实验规范 §4）。",
+        "> 口径：主矩阵是 1 epoch 的 c1-cls-plain-1ep、c2-cls、c3-fusion、c4-no-cnn、c5-no-surface、c6-fusion-mtl；"
+        "3 epoch 组只作轮数补充对照，不得混比（实验规范 §3.1）。",
+        "> 记法：多种子写\"均值 ± 标准差\"；† 表示需要多种子但只跑了 1 个，不能据此下\"优于\"结论（实验规范 §4）。"
+        "目前只有 c1 与 c3 有种子 42/43/44，其余单种子。",
         "> 阈值：c / f 系列为校准后 0.5，b 系列为默认决策边界（LR 0.5 / SVM 0），z 系列为 val 上的 Youden 阈值（实验规范 §2.3）。",
         "> 官方排行榜（全测试集 Macro-F1）：第一 0.9904，第二 0.9571，第三 0.9445。",
     ]
     if dirty:
         parts.append(f"> ⚠️ 以下运行有未提交改动，需在备注中写明，否则不计入报告：{', '.join(dirty)}")
+    parts += ["", "## 0. 分组口径", "",
+              "| 分组 | 包含运行 | 用途 |", "|---|---|---|"]
+    for key in GROUP_ORDER:
+        if not grouped[key]:
+            continue
+        members = ", ".join(sorted({r["code"] for r in grouped[key]}, key=code_sort_key))
+        parts.append(f"| {GROUP_TITLES[key]} | {members} | {GROUP_PURPOSE[key]} |")
+    sec = 1
+    for key in GROUP_ORDER:
+        grp = grouped[key]
+        if not grp:
+            continue
+        gcodes = sorted({r["code"] for r in grp}, key=code_sort_key)
+        parts += [
+            "", f"## {sec}. {GROUP_TITLES[key]}", "", GROUP_NOTES[key], "",
+            f"### {sec}.1 Macro-F1", "",
+            "\"全测试集\"为 6 套评测集混淆矩阵相加后的 Macro-F1，与官方榜单口径一致。", "",
+            metric_table(grp, gcodes, "main", "macro_f1", with_overall=True),
+            "", f"### {sec}.2 AUROC（不依赖阈值）", "",
+            "AUROC 无法由混淆矩阵相加，因此没有\"全测试集\"列。", "",
+            metric_table(grp, gcodes, "main", "auroc", with_overall=False),
+        ]
+        if key != "zeroshot":
+            parts += [
+                "", f"### {sec}.3 Youden 阈值下的 Macro-F1（补充）", "",
+                "阈值在 val 上取 Youden 点，用于对照 val（AI 约 61%）与测试集（1:1）的先验差异。", "",
+                metric_table(grp, gcodes, "youden", "macro_f1", with_overall=True),
+            ]
+        parts += ["", f"### {sec}.4 攻击细分（attack 集，主结果阈值）", "", attack_table(grp, gcodes)]
+        if key == "main":
+            parts += ["", f"### {sec}.5 显著性判定（相对 {baseline}，实验规范 §4）", "",
+                      significance_table(grp, gcodes, baseline)]
+        sec += 1
+    seeded = [r for r in runs if r["code"][:1] in SEEDED_PREFIXES]
     parts += [
-        "", "## 1. 主结果：Macro-F1", "",
-        "\"全测试集\"为 6 套评测集混淆矩阵相加后的 Macro-F1，与官方榜单口径一致。", "",
-        metric_table(runs, codes, "main", "macro_f1", with_overall=True),
-        "", "## 2. AUROC（不依赖阈值）", "",
-        metric_table(runs, codes, "main", "auroc", with_overall=False),
-        "", "## 3. Youden 阈值下的 Macro-F1（补充）", "",
-        "阈值在 val 上取 Youden 点，用于对照 val（AI 约 61%）与测试集（1:1）的先验差异。z 系列主结果已是 Youden，见第 1 节。", "",
-        metric_table(runs, [c for c in codes if not c.startswith("z")], "youden", "macro_f1", with_overall=True),
-        "", "## 4. 长度分档校准后的 Macro-F1（f3-lencal，后处理）", "",
+        "", f"## {sec}. 长度分档校准后的 Macro-F1（f3-lencal，后处理）", "",
         "不重新训练：在 val 的截断副本上按长度分档拟合温度 + Platt（每档 1:1），推理时按字数选档，阈值 0.5。"
-        "只用 val，不碰测试集；与第 1 节逐行对比即为该方法的增益。", "",
-        metric_table(runs, [c for c in codes if c[:1] in SEEDED_PREFIXES], "lencal", "macro_f1", with_overall=True),
-        "", "## 5. 攻击细分（attack 集，主结果阈值）", "",
-        attack_table(runs, codes),
-        "", f"## 6. 显著性判定（相对 {baseline}，实验规范 §4）", "",
-        significance_table(runs, codes, baseline),
-        "", "## 7. 运行信息", "",
+        "只用 val，不碰测试集；与各组主结果逐行对比即为该方法的增益。", "",
+        metric_table(seeded, sorted({r["code"] for r in seeded}, key=code_sort_key), "lencal", "macro_f1",
+                     with_overall=True),
+        "", f"## {sec + 1}. 运行信息", "",
         runinfo_table(runs), "",
     ]
     return "\n".join(parts)
