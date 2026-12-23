@@ -49,6 +49,7 @@
 | c4 | `course-c4-no-cnn.yaml` | c3 去掉 CNN 支路 | CNN 支路的贡献 |
 | c5 | `course-c5-no-surface.yaml` | c3 去掉文体特征支路 | 文体特征的贡献 |
 | c6 | `course-c6-fusion-mtl.yaml` | c3 + 溯源头（权重 0.3）+ SupCon（权重 0.1） | 多任务是否有助于跨模型泛化 |
+| c3b | `course-c3b-fusion-noema.yaml` | c3 关掉 EMA（`ema_decay: 0`），其余不变 | EMA 滞后对 c3 的影响；作为 f4a 的对照组（实验规范 §3.1） |
 | f2 | `course-f2-fusion-crop.yaml` | c3 + 长度截断增强：训练时以 50% 概率把文本截成 32–600 字的前缀（对数均匀），文体特征按截断后的文本重算；val 不截断 | 训练时补上短文本分布，能否缓解 len64 / len128 的失效 |
 | f3 | 无（后处理 `ml/experiments/course_nlp/lencal.py`） | 不训练：把 val 截成 32–768 字的 10 个长度档，每档抽成 1:1 后单独拟合温度 + Platt，推理时按字数选档，阈值 0.5 | 短文本失效是不是阈值问题；`eval` 时对每个模型自动执行 |
 | f4a | `course-f4a-qwen-fusion.yaml` | 把 c3 的骨干换成 Qwen2.5-7B + LoRA（4bit 量化），语义表示取最后一层 | 换成大模型底座本身能带来多少提升 |
@@ -93,6 +94,19 @@ bash training/scripts/course_nlp.sh zeroshot               # 可设 ZS_BATCH（�
 bash training/scripts/course_nlp.sh baselines
 bash training/scripts/course_nlp.sh aggregate
 bash training/scripts/course_nlp.sh pack
+```
+
+### c3b（关掉 EMA 的 c3，实验规范 §3.1）
+
+和 c3 同口径，6 GB 显存即可，耗时与 c3 相同。不依赖 f4，可以随时跑。`all` 和 `seeds` 都不包含它，需要单独执行：
+
+```bash
+bash training/scripts/course_nlp.sh train c3b-fusion-noema      # 种子 42
+bash training/scripts/course_nlp.sh eval  c3b-fusion-noema
+bash training/scripts/course_nlp.sh train c3b-fusion-noema 43
+bash training/scripts/course_nlp.sh eval  c3b-fusion-noema 43
+bash training/scripts/course_nlp.sh train c3b-fusion-noema 44
+bash training/scripts/course_nlp.sh eval  c3b-fusion-noema 44
 ```
 
 ### 方法③（f4 / f5）
@@ -210,7 +224,7 @@ python -m ml.experiments.course_nlp.aggregate --root <解压目录> --out docs/r
   - 攻击细分；
   - 各评测集人类 FPR 在主结果和 MIL 下的对照
 - 攻击细分
-- 按实验规范 §4 做的显著性判定；方法③另按 f4a 对照 c3、f4b 对照 f4a 各判一次
+- 按实验规范 §4 做的显著性判定；方法③另判 4 组：c3b 对照 c3（EMA 的影响）、f4a 对照 c3b（以此为准）和 c3（参考）、f4b 对照 f4a
 - 运行信息
 
 ## 5. 为课程实验修复的训练链路问题
@@ -343,6 +357,11 @@ python -m ml.experiments.course_nlp.demo.server \
 
      命令见 §4。
    - 开跑前先查清 DetectRL-ZH 的形近字攻击是普通汉字替换，还是 Unicode 兼容字符，再决定纠错还原要不要作为附加实验。
-4. **分析与报告**：
+     - 这条结论只决定附加实验，不改 f5 的口径：f5 已登记，看了测试集再改切句规则，等于拿测试集调参；
+     - 查的时候顺带统计攻击有没有改动 `。！？；` 这四个句末标点。如果改了，f5 在这部分样本上会切不开句子，在报告里如实说明即可。
+4. **EMA 滞后**（2026-12-23 发现）：c2–c6 的 EMA 衰减是 0.999，但 1 epoch 只有约 506 步，评估用的影子权重约 60% 仍是初始值，c2–c6 的数值可能偏低。
+   - 补跑 `c3b-fusion-noema`（c3 关掉 EMA，3 个种子）作为 f4a 的对照，命令见 §4；
+   - 报告引用 c2–c6 时要注明，细节见实验规范 §3.1。
+5. **分析与报告**：
    - 图表：主结果表、长度曲线、攻击细分、混淆矩阵、token 概率热力图、特征分布
    - 课程报告按模板写 3000–5000 字，放在本目录
