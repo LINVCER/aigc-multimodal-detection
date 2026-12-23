@@ -18,6 +18,10 @@
   → 解冻策略 + 分层 LR → AdamW + cosine warmup → [Focal + R-Drop + FGM + EMA + 溯源多任务 + SupCon]
   → 每 epoch（或 eval_every_steps）在 val 上算 AUROC / F1 → 早停
   → 最优权重上拟合 温度 + Platt → 低假阳阈值 → 落盘
+
+大模型底座（配置里有 model.llm，课程 f4 系列）走另一条分支：底座量化后冻结，只训练 LoRA 与融合头，
+两者分开设学习率（train.lr / train.head_lr），优化器由 train.optimizer 指定；checkpoint 只存 LoRA 与各个头，
+训练结束时不评测试集。见 ml/common/llm_fusion_model.py 与 docs/reports/course-nlp/实验规范.md §5.4。
 """
 from __future__ import annotations
 
@@ -50,10 +54,10 @@ from ml.training.text.calibration import (
 )
 from ml.training.text.data import (
     TextAIGCDataset, augment_mix_sampler, build_collate, fit_surface_scaler,
-    load_jsonl, scenario_balanced_sampler,
+    load_jsonl, scenario_balanced_sampler, stratified_subset,
 )
 from ml.training.text.losses import SupConLoss, build_main_criterion, rdrop_kl
-from ml.training.text.tricks import EMA, FGM, build_param_groups, set_seed
+from ml.training.text.tricks import EMA, FGM, build_optimizer, build_param_groups, set_seed
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s | %(message)s")
 log = logging.getLogger("train")
@@ -186,8 +190,18 @@ def summarize(ev: dict, probs: np.ndarray | None = None, threshold: float = 0.5)
 # ---------------------------------------------------------------------------
 
 def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int | None = None,
-          dry_run: bool = False) -> dict:
+          dry_run: bool = False, train_fraction: float | None = None) -> dict:
+    """
+    按配置训练一个检测器并落盘 best.pth / metrics.json / run-meta.json
+    @param cfg 训练配置（yaml 加载后的字典）
+    @param max_train_samples 冒烟用：截断训练集条数（val 同时截到 max(200, n/5)）
+    @param epochs_override 覆盖 train.epochs
+    @param dry_run 每个 epoch 只跑 3 个微批，不保存权重
+    @param train_fraction 扫参用：按类别分层抽取这一比例的训练集，val 保持完整
+    @return 最优 checkpoint 对应的指标（metrics.json 的内容）
+    """
     mcfg, dcfg, tcfg = cfg["model"], cfg["data"], cfg["train"]
+    is_llm = bool(mcfg.get("llm"))      # 大模型底座（f4 系列）：4bit + LoRA，见 ml/common/llm_fusion_model.py
     ccfg, ocfg, mlf = cfg.get("calibration", {}), cfg["output"], cfg.get("mlflow", {})
     seed = int(tcfg.get("seed", 42))
     # 训练集采样种子与训练种子分开：多种子重复实验只改训练随机性，不改训练样本；未配置时与 seed 一致（兼容旧配置）
@@ -218,6 +232,10 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
     train_samples = scenario_balanced_sampler(
         train_raw, dcfg.get("scenario_mix", {}), total=dcfg.get("train_total"), seed=sample_seed,
     )
+    if train_fraction:
+        # 扫参用（实验规范 §5.4）：按类别分层抽一部分训练集，val 保持完整，选参口径与正式训练一致
+        train_samples = stratified_subset(train_samples, train_fraction, seed=sample_seed)
+        log.info("train_fraction=%.3f：分层抽取后 train=%d（val 不变）", train_fraction, len(train_samples))
     if max_train_samples:
         train_samples = train_samples[:max_train_samples]
         val_raw = val_raw[: max(200, max_train_samples // 5)]
@@ -255,16 +273,25 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
 
     # ---- 模型
     log.info("building model: %s arch=%s（加载权重中）", mcfg["backbone"], arch)
-    model = FusionAIGCDetector(
-        backbone=mcfg["backbone"], arch=arch,
+    head_kw = dict(
+        arch=arch,
         classifier_hidden=int(mcfg.get("classifier_hidden", 256)), dropout=float(mcfg.get("dropout", 0.1)),
         cnn_kernels=tuple(mcfg.get("cnn_kernels", (2, 3, 5))), cnn_filters=int(mcfg.get("cnn_filters", 128)),
         surface_dim=SURFACE_DIM, surface_hidden=int(mcfg.get("surface_hidden", 64)),
         num_sources=num_sources, gradient_checkpointing=bool(mcfg.get("gradient_checkpointing")),
         local_files_only=local_only,
         use_cnn=use_cnn, use_surface=use_surface,
-    ).to(device)
-    frozen, total_layers = freeze_backbone_except_last(model, int(tcfg.get("unfreeze_layers", 8)))
+    )
+    if is_llm:
+        from ml.common.llm_fusion_model import LLMFusionDetector
+        if float(tcfg.get("fgm_epsilon", 0)) > 0:
+            raise SystemExit("大模型底座不支持 FGM（要训练 5 亿多参数的词嵌入）：train.fgm_epsilon 设为 0")
+        # 底座冻结、只训 LoRA 与融合头；量化时底座直接加载到显卡，.to() 只搬头部
+        model = LLMFusionDetector(backbone=mcfg["backbone"], llm=mcfg["llm"], device=device, **head_kw).to(device)
+        frozen, total_layers = model.num_layers, model.num_layers
+    else:
+        model = FusionAIGCDetector(backbone=mcfg["backbone"], **head_kw).to(device)
+        frozen, total_layers = freeze_backbone_except_last(model, int(tcfg.get("unfreeze_layers", 8)))
     if float(tcfg.get("fgm_epsilon", 0)) > 0:
         # FGM 需要 word embedding 的梯度来算扰动方向；部分解冻会把 embeddings 一起冻住，
         # 此前 FGM 因此静默失效（attack 不扰动，却仍多跑一次同样的 forward/backward）。
@@ -276,13 +303,22 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
     log.info("arch=%s cnn=%s surface=%s params=%.1fM trainable=%.1fM frozen_layers=%d/%d",
              arch, use_cnn, use_surface, sum(p.numel() for p in model.parameters()) / 1e6, n_train / 1e6, frozen, total_layers)
 
-    lw = tcfg.get("layerwise_lr") or {}
-    groups = build_param_groups(
-        model, lr=float(tcfg["lr"]), weight_decay=float(tcfg.get("weight_decay", 0.01)),
-        bottom_factor=float(lw.get("bottom", 0.1)), mid_factor=float(lw.get("mid", 0.5)),
-        head_factor=float(lw.get("head", 5.0)), n_layers=total_layers or None,
-    )
-    optimizer = torch.optim.AdamW(groups)
+    if is_llm:
+        # 实验规范 §5.4：LoRA 与融合头分开设学习率；权重衰减 LoRA 0、融合头 weight_decay
+        groups = model.param_groups(
+            lora_lr=float(tcfg["lr"]), head_lr=float(tcfg.get("head_lr", tcfg["lr"])),
+            head_weight_decay=float(tcfg.get("weight_decay", 0.01)),
+            lora_weight_decay=float(tcfg.get("lora_weight_decay", 0.0)),
+        )
+        log.info("param groups: %s", [(g["name"], len(g["params"]), g["lr"], g["weight_decay"]) for g in groups])
+    else:
+        lw = tcfg.get("layerwise_lr") or {}
+        groups = build_param_groups(
+            model, lr=float(tcfg["lr"]), weight_decay=float(tcfg.get("weight_decay", 0.01)),
+            bottom_factor=float(lw.get("bottom", 0.1)), mid_factor=float(lw.get("mid", 0.5)),
+            head_factor=float(lw.get("head", 5.0)), n_layers=total_layers or None,
+        )
+    optimizer = build_optimizer(groups, str(tcfg.get("optimizer", "adamw")), device)
     accum = int(tcfg.get("grad_accum_steps", 1))
     total_steps = max(1, len(train_loader) * epochs // accum)
     scheduler = get_cosine_schedule_with_warmup(
@@ -409,6 +445,8 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
                 "num_classes": 2, "seed": seed, "sample_seed": sample_seed,
                 "trained_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
+            if is_llm:
+                hparams["llm"] = model.llm_hparams()     # 加载时据此重建底座（量化、加载层数、LoRA 结构）
             if not dry_run:
                 save_checkpoint(best_state_path, model, hparams, params.temperature, params.platt_a, params.platt_b,
                                 thresholds, best_metrics)
@@ -487,6 +525,10 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
 
     # ---- test（可选）
     test_path = dcfg.get("test_jsonl")
+    if is_llm and test_path:
+        # 训练进程里再加载一份 7B 底座会爆显存；评测统一走 course_nlp.sh eval
+        log.info("大模型底座跳过训练结束时的 test 评估（%s），评测请用 course_nlp.sh eval", test_path)
+        test_path = None
     if test_path and os.path.exists(test_path) and os.path.exists(best_state_path) and not dry_run:
         from ml.common.checkpoint import load_detector_from_checkpoint
         best = load_detector_from_checkpoint(best_state_path, device=device)
@@ -506,11 +548,16 @@ def train(cfg: dict, max_train_samples: int | None = None, epochs_override: int 
     with open(os.path.join(out_dir, "metrics.json"), "w", encoding="utf-8") as f:
         json.dump(best_metrics, f, ensure_ascii=False, indent=2, default=float)
     if not dry_run:
-        write_run_meta(out_dir, {"stage": "train", "version": cfg.get("version"), "seed": seed,
-                                 "sample_seed": sample_seed, "train_time_sec": best_metrics["train_time_sec"],
-                                 "train_samples": len(train_samples), "epochs": epochs, "precision": precision,
-                                 "gradient_checkpointing": bool(mcfg.get("gradient_checkpointing")),
-                                 "surface_tokenizer": SURFACE_TOKENIZER if use_surface else None})
+        meta = {"stage": "train", "version": cfg.get("version"), "seed": seed,
+                "sample_seed": sample_seed, "train_time_sec": best_metrics["train_time_sec"],
+                "train_samples": len(train_samples), "epochs": epochs, "precision": precision,
+                "gradient_checkpointing": bool(mcfg.get("gradient_checkpointing")),
+                "surface_tokenizer": SURFACE_TOKENIZER if use_surface else None}
+        if train_fraction:
+            meta["train_fraction"] = train_fraction
+        if is_llm:
+            meta["llm"] = model.llm_hparams()      # 含 pool_layers、LoRA 结构、实际加载层数
+        write_run_meta(out_dir, meta)
     if mlrun:
         import mlflow
         mlflow.log_artifact(os.path.join(out_dir, "metrics.json"))
@@ -544,7 +591,11 @@ def main() -> None:
     p.add_argument("--tag", default=None, help="运行变体标签（如 1ep），输出目录与版本号追加 -{tag}")
     p.add_argument("--grad-ckpt", action="store_true",
                    help="开启梯度检查点（显存不足时用，不改变计算结果），写入配置快照")
+    p.add_argument("--train-fraction", type=float, default=None,
+                   help="扫参用：按类别分层抽取这一比例的训练集，val 保持完整（实验规范 §5.4）")
     args = p.parse_args()
+    if args.train_fraction is not None and not 0 < args.train_fraction <= 1:
+        raise SystemExit(f"--train-fraction 必须在 (0, 1]：{args.train_fraction}")
     cfg = load_config(args.config)
     if args.grad_ckpt:
         cfg["model"]["gradient_checkpointing"] = True
@@ -552,7 +603,8 @@ def main() -> None:
         apply_tag_override(cfg, args.tag)
     if args.seed is not None:
         apply_seed_override(cfg, args.seed)
-    train(cfg, max_train_samples=args.max_train_samples, epochs_override=args.epochs, dry_run=args.dry_run)
+    train(cfg, max_train_samples=args.max_train_samples, epochs_override=args.epochs, dry_run=args.dry_run,
+          train_fraction=args.train_fraction)
 
 
 if __name__ == "__main__":

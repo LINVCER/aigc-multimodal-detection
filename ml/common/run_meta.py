@@ -12,6 +12,7 @@ import json
 import os
 import platform
 import subprocess
+import sys
 import time
 
 __all__ = ["collect_run_meta", "write_run_meta"]
@@ -73,6 +74,11 @@ def collect_run_meta(extra: dict | None = None) -> dict:
         meta["jieba"] = getattr(jieba, "__version__", "unknown")
     except ImportError:
         meta["jieba"] = None
+    # 大模型底座（课程 f4 系列）才用到的库：只在本次运行实际加载过时记录，不为此额外导入
+    for name in ("peft", "bitsandbytes"):
+        mod = sys.modules.get(name)
+        if mod is not None:
+            meta[name] = getattr(mod, "__version__", "unknown")
     meta.update(extra or {})
     return meta
 
