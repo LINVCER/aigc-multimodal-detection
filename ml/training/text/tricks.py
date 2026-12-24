@@ -56,13 +56,20 @@ class FGM:
         self.target = target
         self.backup: dict[str, torch.Tensor] = {}
 
-    def attack(self) -> None:
+    def attack(self) -> int:
+        """
+        沿梯度方向扰动目标 embedding。
+        @return 实际被扰动的参数个数；为 0 说明目标 embedding 被冻结或没有梯度，调用方应跳过对抗 forward
+        """
+        n_attacked = 0
         for n, p in self.model.named_parameters():
             if p.requires_grad and self.target in n and p.grad is not None:
                 self.backup[n] = p.data.clone()
                 norm = torch.norm(p.grad)
                 if norm > 0 and not torch.isnan(norm):
                     p.data.add_(self.epsilon * p.grad / norm)
+                    n_attacked += 1
+        return n_attacked
 
     def restore(self) -> None:
         for n, p in self.model.named_parameters():
@@ -112,3 +119,25 @@ def build_param_groups(
     for (b, nd), params in groups.items():
         out.append({"params": params, "lr": lr * factors[b], "weight_decay": 0.0 if nd else weight_decay, "name": f"{b}{'_nodecay' if nd else ''}"})
     return out
+
+
+OPTIMIZERS = ("adamw", "paged_adamw_8bit")
+
+
+def build_optimizer(groups: list[dict], name: str, device: torch.device) -> torch.optim.Optimizer:
+    """
+    按名称创建优化器；参数组里的 lr / weight_decay 由调用方给定
+    @param groups 参数组（build_param_groups 或 LLMFusionDetector.param_groups 的结果）
+    @param name adamw（torch 自带）或 paged_adamw_8bit（bitsandbytes，大模型 LoRA 训练省显存，需要 CUDA）
+    @param device 训练设备
+    @return 优化器
+    """
+    name = (name or "adamw").lower()
+    if name == "adamw":
+        return torch.optim.AdamW(groups)
+    if name == "paged_adamw_8bit":
+        if device.type != "cuda":
+            raise SystemExit("paged_adamw_8bit 需要 CUDA；本地 CPU 冒烟请把 train.optimizer 设为 adamw")
+        import bitsandbytes as bnb
+        return bnb.optim.PagedAdamW8bit(groups)
+    raise SystemExit(f"train.optimizer 只能是 {OPTIMIZERS}，得到 {name!r}")

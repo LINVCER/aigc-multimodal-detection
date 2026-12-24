@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import logging
 import math
 import re
 from collections import Counter
@@ -34,6 +35,21 @@ except Exception:  # pragma: no cover
 
 
 SURFACE_FEATURE_VERSION = "sf-v1"
+# 实际使用的分词方式：同一个 sf-v1 在有 / 无 jieba 时数值不同，必须随 checkpoint 一起记录
+SURFACE_TOKENIZER = "jieba" if _HAS_JIEBA else "char"
+
+_log = logging.getLogger(__name__)
+
+
+def require_jieba(purpose: str) -> None:
+    """
+    训练 / 拟合文体特征前调用：没装 jieba 时直接报错，避免静默退化成字级统计
+    （退化后维度不变、版本号不变，结果却不同，事后无法区分）
+    @param purpose 调用场景，写进报错信息
+    """
+    if not _HAS_JIEBA:
+        raise RuntimeError(f"{purpose}需要 jieba（training/requirements.txt 已锁定 jieba==0.42.1），"
+                           "当前环境未安装；请先 pip install jieba==0.42.1")
 
 # 特征名即字段顺序；共 30 维
 SURFACE_FEATURE_NAMES: tuple[str, ...] = (
@@ -261,6 +277,7 @@ class SurfaceScaler:
     def to_dict(self) -> dict:
         return {
             "version": SURFACE_FEATURE_VERSION,
+            "tokenizer": SURFACE_TOKENIZER,
             "names": list(SURFACE_FEATURE_NAMES),
             "mean": None if self.mean is None else self.mean.tolist(),
             "std": None if self.std is None else self.std.tolist(),
@@ -275,6 +292,10 @@ class SurfaceScaler:
                 f"surface feature 版本不匹配：checkpoint={d.get('version')} 代码={SURFACE_FEATURE_VERSION}，"
                 "请用同版本代码推理或重训"
             )
+        # 旧 checkpoint 没有 tokenizer 字段，无法判断，跳过
+        if d.get("tokenizer") and d["tokenizer"] != SURFACE_TOKENIZER:
+            _log.warning("文体特征分词方式不一致：checkpoint=%s 当前环境=%s，融合支路的输入分布会偏移，"
+                         "请在与训练相同的环境下推理", d["tokenizer"], SURFACE_TOKENIZER)
         return cls(np.asarray(d["mean"]), np.asarray(d["std"]))
 
 

@@ -1,0 +1,93 @@
+# course-f4b-qwen-mid · 方法③ 第二步：语义和 CNN 支路改读中间层（实验规范 §3.2）
+# ⚠️ DetectRL 为研究用许可：本配置产出的 checkpoint 只用于课程 / 研究，不登记 VERSIONS.md、不部署
+#
+# 相对 f4a 只改一个因素：token 隐状态取选层窗口 [L*-2, L*+2] 内各层输出的平均，再过底座最终的 RMSNorm
+#   （不训练，与 f4a 读到的最后一层同一尺度）。只加载窗口上沿以下的层，窗口以上的层不参与计算。
+#   其余设置（量化、LoRA、学习率、融合头、训练轮数）与 f4a 逐行一致，扫参结果直接沿用 f4a 的。
+#
+# 前置：course_nlp.sh layersel（冻结 Qwen2.5-7B + 训练集加噪验证，只用训练集），
+#   把 layersel.json 里的 pool_layers 填到下面并提交，之后冻结；为 null 时训练直接报错
+# 用法：bash training/scripts/course_nlp.sh train f4b-qwen-mid [43]；eval 时自动追加 f5-mil
+
+version: course-f4b-qwen-mid
+codename: course
+modality: text
+
+model:
+  backbone: Qwen/Qwen2.5-7B
+  local_files_only: false
+  arch: fusion
+  use_cnn: true
+  use_surface: true
+  classifier_hidden: 256
+  dropout: 0.1
+  cnn_kernels: [2, 3, 5]
+  cnn_filters: 128
+  surface_hidden: 64
+  use_source_head: false
+  gradient_checkpointing: true               # §5.4：24 GB 下必须开（course_nlp.sh 默认也加 --grad-ckpt）
+  llm:
+    quantize: nf4                            # 4bit NF4 + 双重量化，计算精度 bf16；不加载 lm_head
+    pool: mid                                # 选层窗口内各层输出的平均，再过底座最终的 RMSNorm
+    pool_layers: null                        # ← 填 layersel.json 的 pool_layers，如 [12, 16]，提交后冻结
+    lora:
+      r: 16                                  # 扫参选定后写回（sweep-summary.md），之后冻结
+      alpha: 32                              # 固定为 2r
+      dropout: 0.05
+      target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+
+data:
+  train_jsonl: ml/datasets/text/data/detectrl/train.jsonl
+  val_jsonl:   ml/datasets/text/data/detectrl/val.jsonl          # 官方 dev，只用于早停 / 校准 / 阈值
+  test_jsonl:  null                          # 训练进程不评测试集（会再加载一份 7B），统一走 course_nlp.sh eval
+  max_length: 512                            # token 数；lenstats 之后如改 384，f4a/b/c 同步且必须在首跑前
+  min_chars: 0
+  train_total: 16200                         # 同 c3：人类 8100 全取 + AI 等量采样 → 1:1
+  sample_seed: 42
+  scenario_mix: {}
+  augment_mix: {}
+  online_augment:                            # 同 c3
+    prob: 0.3
+    p_synonym: 0.15
+    p_shuffle: 0.10
+    p_delete: 0.05
+  num_workers: 4
+
+train:
+  epochs: 1                                  # 与主矩阵口径一致（§3.1）
+  batch_size: 4
+  grad_accum_steps: 8                        # 等效 batch 32；OOM 时只能减 batch 并同比增大累积（§5.4）
+  optimizer: paged_adamw_8bit                # bitsandbytes 分页 8bit AdamW
+  lr: 1.0e-4                                 # LoRA 学习率，扫参选定后写回
+  head_lr: 5.0e-4                            # 融合头学习率
+  weight_decay: 0.01                         # 融合头（bias / norm 不衰减）
+  lora_weight_decay: 0.0
+  warmup_ratio: 0.05                         # 前 5% 步线性预热，之后余弦衰减
+  grad_clip: 1.0
+  precision: bf16
+  seed: 42
+  loss: focal
+  focal_gamma: 2.0
+  focal_alpha: 0.25
+  rdrop_alpha: 0.0                           # 关：每步要多跑一遍 7B 前向，训练时间近乎翻倍
+  ema_decay: 0.0                             # 关：1 epoch 约 506 步，0.999 的 EMA 权重还有约 60% 停在 LoRA 初始值
+  fgm_epsilon: 0.0                           # 关：要训练 5 亿多参数的词嵌入
+  fgm_every: 2
+  source_loss_weight: 0.0
+  contrastive_weight: 0.0
+  contrastive_temperature: 0.07
+  early_stop_patience: 2
+  metric_for_best: val_auroc
+  eval_every_steps: 100                      # 1 epoch 约 506 个优化步，每 100 步在 val 上评一次选最优
+
+calibration:
+  temperature_max_iter: 200
+  platt_c: 1.0
+  target_fprs: [0.01, 0.05]
+
+mlflow:
+  enabled: false
+
+output:
+  checkpoint_dir: ml/checkpoints/text/course/f4b-qwen-mid/
+  save_best_only: true

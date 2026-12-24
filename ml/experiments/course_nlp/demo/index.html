@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>中文 AI 生成文本检测 · 课程演示</title>
+<style>
+  :root{
+    --paper:#fbfaf7; --surface:#ffffff; --ink:#1a1a16; --ink-2:#56534b; --ink-3:#8d897f;
+    --rule:#e4e0d7; --rule-2:#f1eee7;
+    --ai:#a2482f; --hu:#2e6b5a;
+    --mono:ui-monospace,"Cascadia Mono","JetBrains Mono",Consolas,monospace;
+  }
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;background:var(--paper);color:var(--ink);
+    font:15.5px/1.7 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+  .wrap{max-width:720px;margin:0 auto;padding:44px 24px 64px}
+
+  /* 页眉 */
+  .masthead{display:flex;align-items:flex-start;justify-content:space-between;gap:24px;padding-bottom:18px}
+  h1{margin:0;font-size:19px;font-weight:600;letter-spacing:.01em}
+  .sub{margin:6px 0 0;font-size:13px;color:var(--ink-3)}
+  .local{margin:2px 0 0;font-size:12px;color:var(--ink-3);text-align:right;line-height:1.6;white-space:nowrap}
+  .modelbar{margin:0;padding:12px 0;border-top:1px solid var(--rule);border-bottom:1px solid var(--rule);
+    font-size:12.5px;color:var(--ink-2);line-height:1.8;word-break:break-word}
+  .modelbar b{font-weight:600;color:var(--ink)}
+  .modelbar .dim{display:block;color:var(--ink-3);font-size:12px}
+  .modelbar .model{display:block}
+  .modelbar .model + .model{margin-top:10px}
+
+  /* 输入 */
+  .entry{padding-top:24px}
+  .label{display:block;margin:0 0 8px;font-size:12px;letter-spacing:.08em;color:var(--ink-3)}
+  textarea{display:block;width:100%;min-height:150px;resize:vertical;padding:15px 17px;
+    border:1px solid var(--rule);border-radius:8px;background:var(--surface);color:var(--ink);
+    font:15.5px/1.75 inherit;outline:none;transition:border-color .15s,box-shadow .15s}
+  textarea:focus{border-color:var(--ink-3);box-shadow:0 0 0 3px rgba(26,26,22,.05)}
+  .row{display:flex;align-items:center;gap:16px;margin-top:12px;flex-wrap:wrap}
+  .meta{font-size:12.5px;color:var(--ink-3)}
+  .meta b{font-family:var(--mono);font-weight:600;color:var(--ink-2);font-variant-numeric:tabular-nums}
+  .spacer{flex:1}
+  button{font:inherit}
+  .btn-ghost{border:0;background:none;padding:6px 2px;font-size:13.5px;color:var(--ink-2);cursor:pointer;
+    text-decoration:underline;text-decoration-color:var(--rule);text-underline-offset:3px}
+  .btn-ghost:hover{color:var(--ink);text-decoration-color:var(--ink-3)}
+  .btn-primary{border:0;border-radius:7px;padding:9px 24px;background:var(--ink);color:var(--paper);
+    font-size:14px;font-weight:600;cursor:pointer;transition:background .15s}
+  .btn-primary:hover{background:#000}
+  .btn-primary:disabled{background:#a8a49a;cursor:wait}
+  .samples{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;margin-top:16px;font-size:12.5px;color:var(--ink-3)}
+  .sbtn{border:0;background:none;padding:2px 0;font-size:12.5px;color:var(--ink-2);cursor:pointer}
+  .sbtn:hover{color:var(--ink);text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--ink-3)}
+  .sbtn:disabled{color:var(--ink-3);opacity:.5;cursor:not-allowed;text-decoration:none}
+  .sep{color:#b8b3a6;padding:0 2px}
+  .note{margin:12px 0 0;font-size:12.5px;color:var(--ink-2);line-height:1.7}
+  .note.warn{color:#8a5a1f}
+
+  /* 结果 */
+  .output{margin-top:32px;padding-top:24px;border-top:1px solid var(--rule)}
+  .empty{margin:0;font-size:13.5px;color:var(--ink-3)}
+  .res + .res{margin-top:30px;padding-top:26px;border-top:1px solid var(--rule-2)}
+  .verdict-line{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap}
+  .pct{font-size:54px;font-weight:600;line-height:1;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+  .verdict{font-size:13px;letter-spacing:.02em;color:var(--ink-2)}
+  .verdict::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;
+    background:currentColor;margin-right:7px;vertical-align:1px}
+  .res.ai .verdict{color:var(--ai)} .res.hu .verdict{color:var(--hu)}
+  .judge{font-size:12px;color:var(--ink-3)}
+  .ms{margin-left:auto;font-family:var(--mono);font-size:12px;color:var(--ink-3);white-space:nowrap}
+  .meter{position:relative;height:2px;margin-top:22px;background:var(--rule)}
+  .meter-fill{position:absolute;left:0;top:0;bottom:0;width:0;transition:width .4s cubic-bezier(.25,.8,.3,1)}
+  .res.ai .meter-fill{background:var(--ai)} .res.hu .meter-fill{background:var(--hu)}
+  .meter-thr{position:absolute;top:-4px;bottom:-4px;width:1px;background:var(--ink-3)}
+  .meter-scale{position:relative;height:20px;margin-top:8px;font-family:var(--mono);font-size:11px;color:var(--ink-3)}
+  .meter-scale .thr-label{position:absolute;top:0;transform:translateX(-50%);white-space:nowrap}
+  .meter-scale .end{position:absolute;top:0}
+  .meter-scale .end.l{left:0} .meter-scale .end.r{right:0}
+  .detail{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:9px 26px;
+    margin:26px 0 0;font-size:13px}
+  .detail dt{color:var(--ink-3);white-space:nowrap}
+  .detail dd{margin:0;color:var(--ink);min-width:0;word-break:break-word}
+  .detail .v{font-family:var(--mono);font-size:12.5px;font-variant-numeric:tabular-nums}
+  .detail .dim{color:var(--ink-3);font-size:12px;margin-left:8px}
+  .styleline{margin:20px 0 0;padding-top:14px;border-top:1px solid var(--rule-2);
+    font-size:12.5px;color:var(--ink-3);line-height:1.8}
+  .styleline b{font-weight:600;color:var(--ink-2);font-variant-numeric:tabular-nums}
+
+  /* 记录 */
+  .log{margin-top:44px;padding-top:24px;border-top:1px solid var(--rule)}
+  .log h2{margin:0 0 10px;font-size:12px;font-weight:500;letter-spacing:.08em;color:var(--ink-3)}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th,td{text-align:left;padding:8px 12px 8px 0;border-bottom:1px solid var(--rule-2);vertical-align:top}
+  th{font-weight:500;color:var(--ink-3);border-bottom-color:var(--rule)}
+  td.num{font-family:var(--mono);white-space:nowrap;font-variant-numeric:tabular-nums}
+  td.txt{color:var(--ink-2);max-width:360px}
+  .ok{color:var(--hu)} .bad{color:var(--ai)}
+  .delta{font-size:10.5px;margin-left:4px;color:var(--ink-3)}
+  .tally{margin:12px 0 0;font-size:12px;color:var(--ink-3)}
+  .tally b{font-family:var(--mono);color:var(--ink-2);font-weight:600}
+
+  footer{margin-top:44px;padding-top:18px;border-top:1px solid var(--rule);
+    font-size:12px;line-height:1.8;color:var(--ink-3)}
+  :focus-visible{outline:2px solid var(--ink);outline-offset:2px;border-radius:2px}
+  textarea:focus-visible{outline:none}
+
+  @media (max-width:640px){
+    .wrap{padding:36px 18px 56px}
+    .masthead{flex-direction:column;gap:10px}
+    .local{text-align:left;white-space:normal}
+    .pct{font-size:44px}
+    .ms{margin-left:0;width:100%}
+    .detail{grid-template-columns:1fr;gap:2px}
+    .detail dd{margin-bottom:10px}
+    td.txt{max-width:none}
+  }
+  @media (prefers-reduced-motion:reduce){
+    *{transition:none!important}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="masthead">
+    <div>
+      <h1>中文 AI 生成文本检测</h1>
+      <p class="sub">DetectRL-ZH · 《自然语言处理》课程实验 · 输入一段中文，查看模型的真实判定</p>
+    </div>
+    <p class="local">仅本机运行<br>文本不上传</p>
+  </header>
+  <p class="modelbar" id="modelbar">正在加载模型……</p>
+
+  <main>
+    <section class="entry" aria-label="输入文本">
+      <label class="label" for="text">待检测文本</label>
+      <textarea id="text" placeholder="粘贴或输入一段中文文本，然后点「检测」。"></textarea>
+      <div class="row">
+        <span class="meta">字数 <b id="chars">0</b></span>
+        <span class="meta" id="tokmeta" hidden>token <b id="tokens">0</b></span>
+        <span class="spacer"></span>
+        <button class="btn-ghost" id="clear" type="button">清空</button>
+        <button class="btn-primary" id="go" type="button">检测</button>
+      </div>
+      <div class="samples"><span>示例</span><span id="groups"></span></div>
+      <p class="note" id="origin" hidden></p>
+      <p class="note warn" id="notice" hidden></p>
+    </section>
+
+    <section class="output" aria-label="检测结果" aria-live="polite">
+      <p class="empty" id="empty">还没有结果。输入文本后点「检测」。</p>
+      <div id="result" hidden></div>
+      <p class="styleline" id="styleline" hidden></p>
+    </section>
+
+    <section class="log" id="logsec" hidden>
+      <h2>本场记录</h2>
+      <table>
+        <thead id="hhead"></thead>
+        <tbody id="hbody"></tbody>
+      </table>
+      <p class="tally" id="tally"></p>
+    </section>
+  </main>
+
+  <footer>
+    概率口径与离线评测一致：取分类头的 AI logit，经 checkpoint 中 val 拟合的温度缩放与 Platt 校准，再与阈值比较。
+    校准参数、阈值与 val 指标都在服务启动时从 checkpoint 读出，页面不写死任何结果；64 字短文本是已知的薄弱环节。
+  </footer>
+</div>
+
+<script>
+"use strict";
+/** 页面状态：模型信息、当前示例、历史记录 */
+const S = { models: [], sample: null, history: [], busy: false };
+const $ = (id) => document.getElementById(id);
+
+/**
+ * 创建元素并设置属性 / 子节点（文本一律走 textContent，避免注入）
+ * @param {string} tag 标签名
+ * @param {object} attrs 属性，class / text / style / hidden 特殊处理
+ * @param {Array} kids 子节点或字符串
+ * @return {HTMLElement} 新元素
+ */
+function el(tag, attrs = {}, kids = []) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null) continue;
+    if (k === "class") e.className = v;
+    else if (k === "text") e.textContent = v;
+    else if (k === "style") e.style.cssText = v;
+    else if (k === "hidden") e.hidden = !!v;
+    else e.setAttribute(k, v);
+  }
+  for (const c of [].concat(kids)) if (c !== null && c !== undefined) e.append(c);
+  return e;
+}
+
+/**
+ * 百分比格式
+ * @param {number} p 0–1 的概率
+ * @return {string} 如 87.3%
+ */
+const pct = (p) => (p * 100).toFixed(1) + "%";
+
+/**
+ * 读取模型与示例分组信息，渲染模型信息行与示例按钮
+ * @return {Promise<void>}
+ */
+async function loadInfo() {
+  const info = await (await fetch("/api/info")).json();
+  S.models = info.models;
+  const bar = $("modelbar");
+  bar.replaceChildren();
+  for (const m of info.models) {
+    const cal = m.calibration || {};
+    const head = el("span", {}, [
+      el("b", { text: m.version || m.name }),
+      el("span", { text: ` · ${m.name} · ${m.arch === "cls_only" ? "仅 CLS" : "融合"}` +
+        (m.use_cnn ? " · CNN" : "") + (m.use_surface ? " · 文体特征" : "") + (m.source_head ? " · 溯源头" : "") }),
+    ]);
+    if (m.val_auroc != null) {
+      head.append(el("span", { text: ` · val AUROC ${m.val_auroc.toFixed(4)} · macro-F1 ${m.val_macro_f1.toFixed(4)}` }));
+    }
+    const dim = el("span", { class: "dim",
+      text: `校准 T=${cal.temperature.toFixed(3)} · a=${cal.platt_a.toFixed(3)} · b=${cal.platt_b.toFixed(3)}` +
+        ` · 阈值 ${m.threshold.toFixed(2)} ← ${m.threshold_source}` });
+    bar.append(el("div", { class: "model" }, [head, dim]));
+  }
+  const g = $("groups");
+  for (const s of info.samples) {
+    if (g.childElementCount) g.append(el("span", { class: "sep", text: "·" }));
+    const b = el("button", { class: "sbtn", type: "button", text: s.title, title: `${s.count} 条可抽` });
+    b.disabled = !s.count;
+    b.onclick = () => drawSample(s.key);
+    g.append(b);
+  }
+  if (!info.samples.some((s) => s.count)) g.append(el("span", { text: "（未找到本地评测集）" }));
+  renderHistoryHead();
+}
+
+/**
+ * 从指定分组抽一条示例填入输入框；真实标签先隐藏
+ * @param {string} key 分组键
+ * @return {Promise<void>}
+ */
+async function drawSample(key) {
+  const r = await fetch("/api/sample?kind=" + encodeURIComponent(key));
+  const s = await r.json();
+  if (!r.ok) return showNote($("notice"), s.error || "抽样失败");
+  S.sample = s;
+  $("text").value = s.text;
+  updateCount();
+  showNote($("origin"), `示例：${s.group} · 评测集 ${s.set} · 真实标签检测后揭晓`);
+  showNote($("notice"), "");
+  $("empty").hidden = false;
+  $("empty").textContent = "已填入示例，点「检测」查看结果。";
+  $("result").hidden = true;
+  $("styleline").hidden = true;
+}
+
+/** 更新字数 */
+function updateCount() { $("chars").textContent = [...$("text").value.trim()].length; }
+
+/**
+ * 显示 / 隐藏一段提示文字
+ * @param {HTMLElement} node 提示节点
+ * @param {string} msg 提示内容，空串表示隐藏
+ */
+function showNote(node, msg) { node.textContent = msg || ""; node.hidden = !msg; }
+
+/**
+ * 当前文本是否仍是抽到的示例原文（改动过就不再按示例标签算对错）
+ * @return {boolean} 是否为原文
+ */
+const isPristine = () => S.sample && $("text").value.trim() === S.sample.text.trim();
+
+/**
+ * 调用后端检测并渲染结果、文体读数与历史
+ * @return {Promise<void>}
+ */
+async function detect() {
+  const text = $("text").value.trim();
+  if (!text || S.busy) return;
+  S.busy = true;
+  const go = $("go");
+  go.disabled = true;
+  go.textContent = "检测中";
+  showNote($("notice"), "");
+  try {
+    const r = await fetch("/api/predict", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }),
+    });
+    const d = await r.json();
+    if (!r.ok) {
+      showNote($("notice"), d.error || "检测失败");
+      $("empty").hidden = false;
+      $("empty").textContent = "检测失败。";
+      $("result").hidden = true;
+      return;
+    }
+    const truth = isPristine() ? S.sample.label : null;
+    $("empty").hidden = true;
+    $("result").hidden = false;
+    renderResults(d, truth);
+    renderStyle(d.facts);
+    pushHistory(text, d, truth);
+    $("tokmeta").hidden = false;
+    $("tokens").textContent = d.tokens;
+    if (d.truncated) showNote($("notice"), `文本有 ${d.tokens} 个 token，超过 ${d.max_length}，模型只看了前 ${d.max_length} 个。`);
+    else if ([...text].length < 100) showNote($("notice"), "不足 100 字，短文本是本模型已知的薄弱环节，判定不稳定。");
+    if (S.sample) {
+      if (truth !== null) {
+        const ai = S.sample.label === 1;
+        $("origin").replaceChildren(
+          el("span", { text: `示例：${S.sample.group} · 评测集 ${S.sample.set} · 真实标签 ` }),
+          el("b", { text: ai ? "AI 生成" : "人类撰写", style: `color:var(--${ai ? "ai" : "hu"})` }),
+          el("span", { text: S.sample.augment !== "none" ? `（攻击方式：${S.sample.augment}）` : "" }));
+        $("origin").hidden = false;
+      } else {
+        showNote($("origin"), `文本已改动，不再对照示例「${S.sample.group}」的真实标签。`);
+      }
+    }
+  } catch (e) {
+    showNote($("notice"), "请求失败：" + e.message);
+  } finally {
+    S.busy = false;
+    go.disabled = false;
+    go.textContent = "检测";
+  }
+}
+
+/**
+ * 渲染每个模型的结果：判决、概率、阈值刻度、校准与版本明细
+ * @param {object} d 后端返回
+ * @param {number|null} truth 真实标签（未知为 null）
+ */
+function renderResults(d, truth) {
+  const box = $("result");
+  box.replaceChildren();
+  d.models.forEach((r, i) => {
+    const meta = S.models.find((m) => m.name === r.name) || {};
+    const res = el("div", { class: "res " + (r.is_ai ? "ai" : "hu") });
+    const line = el("div", { class: "verdict-line" }, [
+      el("span", { class: "pct", text: pct(r.prob) }),
+      el("span", { class: "verdict", text: r.is_ai ? "判为 AI 生成" : "判为人类撰写" }),
+    ]);
+    if (truth !== null) {
+      const hit = (r.is_ai ? 1 : 0) === truth;
+      line.append(el("span", { class: "judge " + (hit ? "ok" : "bad"), text: hit ? "与真实标签一致" : "与真实标签不一致" }));
+    }
+    if (i === 0) line.append(el("span", { class: "ms", text: `${d.tokens} token · ${d.ms} ms` }));
+
+    const fill = el("div", { class: "meter-fill" });
+    const meter = el("div", { class: "meter" }, [fill,
+      el("div", { class: "meter-thr", style: `left:calc(${(r.threshold * 100).toFixed(2)}% - .5px)` })]);
+    const scale = el("div", { class: "meter-scale" }, [
+      el("span", { class: "end l", text: "0 人类" }),
+      el("span", { class: "thr-label", style: `left:${(r.threshold * 100).toFixed(2)}%`, text: `阈值 ${r.threshold.toFixed(2)}` }),
+      el("span", { class: "end r", text: "AI 1" }),
+    ]);
+
+    const cal = r.calibration;
+    const detail = el("dl", { class: "detail" }, [
+      el("dt", { text: "校准后概率" }), el("dd", {}, [el("span", { class: "v", text: pct(r.prob) })]),
+      el("dt", { text: "校准前概率" }), el("dd", {}, [el("span", { class: "v", text: pct(r.raw_prob) }),
+        el("span", { class: "dim", text: `logit ${r.raw_logit.toFixed(3)}，未经校准` })]),
+      el("dt", { text: "校准参数" }), el("dd", {}, [el("span", { class: "v", text: `T ${cal.temperature.toFixed(3)} · a ${cal.platt_a.toFixed(3)} · b ${cal.platt_b.toFixed(3)}` }),
+        el("span", { class: "dim", text: cal.applied ? "已应用，checkpoint 内 val 拟合" : "未应用" })]),
+      el("dt", { text: "判定阈值" }), el("dd", {}, [el("span", { class: "v", text: r.threshold.toFixed(2) }),
+        el("span", { class: "dim", text: `来源 ${r.threshold_source}` })]),
+      el("dt", { text: "模型版本" }), el("dd", {}, [el("span", { class: "v", text: r.version || meta.version || "—" }),
+        el("span", { class: "dim", text: `${r.name}${meta.tag ? ` · ${meta.tag}` : ""}${meta.best_step != null ? ` · step ${meta.best_step}` : ""}` })]),
+    ]);
+
+    res.append(line, meter, scale, detail);
+    box.append(res);
+    requestAnimationFrame(() => { fill.style.width = (r.prob * 100).toFixed(1) + "%"; });
+  });
+}
+
+/**
+ * 渲染文体读数（单行文本，不做卡片）
+ * @param {object} f surface_facts 返回的读数
+ */
+function renderStyle(f) {
+  const box = $("styleline");
+  if (!f || !f.sentences) { box.hidden = true; return; }
+  const markers = f.discourseMarkerList && f.discourseMarkerList.length ? f.discourseMarkerList.join(" / ") : "未命中";
+  box.hidden = false;
+  box.replaceChildren(
+    el("span", { text: "文体读数 " }),
+    el("b", { text: `${f.chars} 字` }), el("span", { text: " · 句 " }), el("b", { text: f.sentences }),
+    el("span", { text: " · 平均句长 " }), el("b", { text: f.avgSentLen }),
+    el("span", { text: " · TTR " }), el("b", { text: f.ttr }),
+    el("span", { text: " · 连接词 " }), el("b", { text: markers }),
+  );
+}
+
+/** 渲染历史表头（每个模型一列） */
+function renderHistoryHead() {
+  $("hhead").replaceChildren(el("tr", {}, [el("th", { text: "#" }), el("th", { text: "文本" }), el("th", { text: "来源" }),
+    ...S.models.map((m) => el("th", { text: m.name })), el("th", { text: "真实标签" })]));
+}
+
+/**
+ * 追加一条历史，并与上一条比较概率变化（用于"改几个字再测"）
+ * @param {string} text 文本
+ * @param {object} d 后端返回
+ * @param {number|null} truth 真实标签
+ */
+function pushHistory(text, d, truth) {
+  const prev = S.history[S.history.length - 1];
+  const origin = S.sample ? (truth !== null ? S.sample.group : S.sample.group + "（已改动）") : "手动输入";
+  S.history.push({ text, d, truth, origin });
+  $("logsec").hidden = false;
+  const tb = $("hbody");
+  const cells = d.models.map((r) => {
+    const td = el("td", { class: "num" }, [el("span", { text: pct(r.prob) })]);
+    const p = prev && prev.d.models.find((x) => x.name === r.name);
+    if (p) {
+      const dv = (r.prob - p.prob) * 100;
+      if (Math.abs(dv) >= 0.05) td.append(el("span", { class: "delta", text: (dv > 0 ? "+" : "−") + Math.abs(dv).toFixed(1) }));
+    }
+    if (truth !== null) td.append(el("span", { class: (r.is_ai ? 1 : 0) === truth ? "ok" : "bad", text: (r.is_ai ? 1 : 0) === truth ? " ✓" : " ✗" }));
+    return td;
+  });
+  const short = [...text].length > 48 ? [...text].slice(0, 48).join("") + "…" : text;
+  tb.prepend(el("tr", {}, [el("td", { class: "num", text: String(S.history.length) }), el("td", { class: "txt", text: short }),
+    el("td", { text: origin }), ...cells,
+    el("td", { text: truth === null ? "—" : truth === 1 ? "AI" : "人类" })]));
+  renderTally();
+}
+
+/** 统计本场带真实标签的示例上各模型的命中数 */
+function renderTally() {
+  const done = S.history.filter((h) => h.truth !== null);
+  const box = $("tally");
+  box.replaceChildren();
+  if (!done.length) return;
+  for (const m of S.models) {
+    const hit = done.filter((h) => { const r = h.d.models.find((x) => x.name === m.name); return r && (r.is_ai ? 1 : 0) === h.truth; }).length;
+    box.append(el("span", {}, [m.name + " 命中 ", el("b", { text: `${hit}/${done.length}` }), "　"]));
+  }
+}
+
+$("go").onclick = detect;
+$("clear").onclick = () => {
+  $("text").value = ""; S.sample = null;
+  showNote($("origin"), ""); showNote($("notice"), "");
+  updateCount(); $("text").focus();
+};
+$("text").addEventListener("input", updateCount);
+$("text").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); detect(); } });
+loadInfo().catch((e) => { $("modelbar").textContent = "加载模型信息失败：" + e.message; });
+</script>
+</body>
+</html>

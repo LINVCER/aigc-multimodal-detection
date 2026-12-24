@@ -1,0 +1,87 @@
+# course-f2-fusion-crop · 第二阶段改进：c3 + 长度截断增强（DetectRL-ZH）
+# ⚠️ DetectRL 为研究用许可：本目录所有配置产出的 checkpoint 只用于课程 / 研究，不登记 VERSIONS.md、不部署
+#
+# 相对母配置 course-c3-fusion.yaml 只改一个因素：data.length_crop（另有 version / 输出目录随编号变化）
+# 动机：测试集 len64 / len128 是截短后的文本，训练集几乎没有这么短的样本；c 系列在 len64 上
+#       AUROC 约 0.80–0.90 而 Macro-F1 只有 0.34–0.60，说明短文本的分数整体偏移。
+# 做法：训练时以 50% 概率把文本截成前缀，长度在 32–600 字之间按对数均匀抽取，文体特征按截断后文本重算；
+#       val 不截断（早停 / 校准 / 阈值口径不变），测试集照常评测。
+#
+# 用法（主矩阵口径，1 epoch + 梯度检查点）：bash training/scripts/course_nlp.sh train f2-fusion-crop
+
+version: course-f2-fusion-crop
+codename: course
+modality: text
+
+model:
+  backbone: hfl/chinese-roberta-wwm-ext
+  local_files_only: false
+  arch: fusion
+  use_cnn: true
+  use_surface: true
+  classifier_hidden: 256
+  dropout: 0.1
+  cnn_kernels: [2, 3, 5]
+  cnn_filters: 128
+  surface_hidden: 64
+  use_source_head: false
+  gradient_checkpointing: false
+
+data:
+  train_jsonl: ml/datasets/text/data/detectrl/train.jsonl
+  val_jsonl:   ml/datasets/text/data/detectrl/val.jsonl          # 官方 dev，只用于早停 / 校准 / 阈值
+  test_jsonl:  ml/datasets/text/data/detectrl/evalsets/eval_normal.jsonl
+  max_length: 512
+  min_chars: 0                               # DetectRL 自带长度分布，不再按 120 字过滤
+  train_total: 16200                         # 人类 8100 全取 + AI 等量采样 → 1:1，与测试集先验一致
+  sample_seed: 42                            # 训练集采样种子，与 train.seed 分开：多种子重复时训练样本不变
+  scenario_mix: {}                           # 按数据自身场景分布（asap / cnewsum / csl 各 1/3）
+  augment_mix: {}
+  online_augment:
+    prob: 0.3
+    p_synonym: 0.15
+    p_shuffle: 0.10
+    p_delete: 0.05
+  length_crop:                               # 本组唯一改动：长度截断增强（只作用于训练集）
+    prob: 0.5
+    min_chars: 32
+    max_chars: 600
+  num_workers: 4
+
+train:
+  epochs: 3
+  batch_size: 16
+  grad_accum_steps: 2                        # 等效 batch 32
+  lr: 2.0e-5
+  weight_decay: 0.01
+  warmup_ratio: 0.1
+  grad_clip: 1.0
+  unfreeze_layers: 8
+  layerwise_lr: {bottom: 0.25, mid: 0.5, head: 5.0}
+  precision: bf16                            # 不支持 bf16 的卡自动退回 fp16
+  seed: 42
+  loss: focal
+  focal_gamma: 2.0
+  focal_alpha: 0.25
+  rdrop_alpha: 0.5
+  ema_decay: 0.999
+  fgm_epsilon: 0.5
+  fgm_every: 2
+  source_loss_weight: 0.0
+  contrastive_weight: 0.0
+  contrastive_temperature: 0.07
+  early_stop_patience: 2
+  metric_for_best: val_auroc
+  eval_every_steps: 0
+
+calibration:
+  temperature_max_iter: 200
+  platt_c: 1.0
+  target_fprs: [0.01, 0.05]
+
+mlflow:
+  enabled: false
+
+output:
+  checkpoint_dir: ml/checkpoints/text/course/f2-fusion-crop/
+  save_best_only: true

@@ -11,6 +11,7 @@ JSONL schema 见 ml/datasets/text/schema.py。本模块负责：
 """
 from __future__ import annotations
 
+import math
 import random
 from collections import defaultdict
 from typing import Callable, Iterable, Sequence
@@ -29,7 +30,7 @@ from ml.datasets.text.schema import (
 )
 
 __all__ = [
-    "TextSample", "load_jsonl", "scenario_balanced_sampler", "augment_mix_sampler",
+    "TextSample", "load_jsonl", "scenario_balanced_sampler", "augment_mix_sampler", "stratified_subset",
     "TextAIGCDataset", "build_collate", "fit_surface_scaler",
 ]
 
@@ -70,7 +71,11 @@ def scenario_balanced_sampler(
     for s in samples:
         by_sc[s.scenario].append(s)
     total = total or sum(len(v) for v in by_sc.values())
-    weights = {sc: float(mix.get(sc, 0.0)) for sc in SCENARIOS}
+    weights = {sc: float((mix or {}).get(sc, 0.0)) for sc in SCENARIOS}
+    if sum(weights.values()) <= 0:
+        # 未配置 scenario_mix（或全为 0）时按数据自身的场景分布采样；
+        # 此前这里会让每个场景都分到 0 条，静默返回空训练集
+        weights = {sc: float(len(by_sc.get(sc, []))) for sc in SCENARIOS}
     wsum = sum(weights.values()) or 1.0
     weights = {k: v / wsum for k, v in weights.items()}
 
@@ -87,7 +92,9 @@ def scenario_balanced_sampler(
         picked = _take(pos, half, rng) + _take(neg, want - half, rng)
         if len(picked) < want:   # 一侧不足则另一侧补
             short = want - len(picked)
-            spare = [x for x in pool if x not in picked]
+            # 按对象身份去重：dataclass 的 == 会逐字段比较，`x not in picked` 在数万条时是 O(n²)
+            picked_ids = {id(x) for x in picked}
+            spare = [x for x in pool if id(x) not in picked_ids]
             picked += _take(spare, short, rng)
         out.extend(picked)
         remaining -= len(picked)
@@ -120,6 +127,28 @@ def augment_mix_sampler(
     for aug, pool in by_aug.items():
         if aug != "none" and aug not in augment_mix:
             out.extend(pool)
+    rng.shuffle(out)
+    return out
+
+
+def stratified_subset(samples: Sequence[TextSample], fraction: float, seed: int = 42) -> list[TextSample]:
+    """
+    按标签分层抽取训练集的一部分（扫参用，实验规范 §5.4），每类各抽 round(n_类 × fraction) 条、至少 1 条
+    @param samples 已采样好的训练集
+    @param fraction 抽取比例，(0, 1]；1 时原样返回（顺序打乱）
+    @param seed 随机种子；同一种子、同一输入得到同一子集，各扫参组看到的训练样本一致
+    @return 抽取后的样本列表（已打乱）
+    """
+    if not 0 < fraction <= 1:
+        raise ValueError(f"fraction 必须在 (0, 1]：{fraction}")
+    rng = random.Random(seed)
+    by_label: dict[int, list[TextSample]] = defaultdict(list)
+    for s in samples:
+        by_label[int(s.label)].append(s)
+    out: list[TextSample] = []
+    for label in sorted(by_label):
+        pool = by_label[label]
+        out.extend(_take(pool, max(1, int(round(len(pool) * fraction))), rng))
     rng.shuffle(out)
     return out
 
@@ -164,6 +193,25 @@ def online_augment(text: str, rng: random.Random, p_synonym: float = 0.15, p_shu
     return text
 
 
+def length_crop(text: str, rng: random.Random, min_chars: int = 32, max_chars: int = 600) -> str:
+    """
+    长度截断增强：取文本前缀，长度在 [min_chars, max_chars] 内按对数均匀抽取（短文本被抽中的机会更多）
+    测试集的 len64 / 128 / 256 / 512 档是截短后的文本，训练集几乎没有这么短的样本，这里补上这一分布
+    @param text 原文
+    @param rng 随机数生成器
+    @param min_chars 最短保留字数
+    @param max_chars 最长保留字数
+    @return 截断后的文本；原文不长于 min_chars 时原样返回
+    """
+    if len(text) <= min_chars:
+        return text
+    hi = min(max_chars, len(text))
+    if hi <= min_chars:
+        return text
+    keep = int(round(math.exp(rng.uniform(math.log(min_chars), math.log(hi)))))
+    return text[:max(min_chars, min(keep, hi))]
+
+
 # ---------------------------------------------------------------------------
 # Dataset / collate
 # ---------------------------------------------------------------------------
@@ -187,6 +235,8 @@ class TextAIGCDataset(Dataset):
         augment_kw: dict | None = None,
         seed: int = 42,
         precompute_surface: bool = True,
+        crop_prob: float = 0.0,
+        crop_kw: dict | None = None,
     ) -> None:
         self.samples = list(samples)
         self.tokenizer = tokenizer
@@ -196,6 +246,9 @@ class TextAIGCDataset(Dataset):
         self.augment_prob = augment_prob
         self.augment_kw = augment_kw or {}
         self.rng = random.Random(seed)
+        # 长度截断增强（默认关闭）；截断后文体特征按截断后的文本重算，与测试时的短文本口径一致
+        self.crop_prob = crop_prob
+        self.crop_kw = crop_kw or {}
         # 表层特征在原文上预计算；在线增强后的文本不重算（增强只改语义支路，f 保持原文统计——刻意如此，
         # 让模型学到"表层规律稳定、语义扰动"这一改写场景的真实分布）
         self._surface: np.ndarray | None = None
@@ -211,9 +264,17 @@ class TextAIGCDataset(Dataset):
         text = s.text
         if self.augment_prob > 0 and self.rng.random() < self.augment_prob:
             text = online_augment(text, self.rng, **self.augment_kw)
+        cropped = False
+        if self.crop_prob > 0 and self.rng.random() < self.crop_prob:   # 关闭时不消耗随机数，旧实验的随机序列不变
+            new = length_crop(text, self.rng, **self.crop_kw)
+            cropped = len(new) != len(text)
+            text = new
         enc = self.tokenizer(text, max_length=self.max_length, truncation=True, padding=False, return_tensors=None)
         if self.use_surface:
-            surf = self._surface[idx] if self._surface is not None else self.scaler.transform(extract_surface_features(text)[None])[0]
+            if self._surface is not None and not cropped:
+                surf = self._surface[idx]
+            else:
+                surf = self.scaler.transform(extract_surface_features(text)[None])[0]
         else:
             surf = np.zeros(SURFACE_DIM, np.float32)
         return {
@@ -227,8 +288,17 @@ class TextAIGCDataset(Dataset):
         }
 
 
-def build_collate(pad_token_id: int) -> Callable[[list[dict]], dict]:
-    def collate(batch: list[dict]) -> dict:
+class _Collate:
+    """
+    动态 padding 的 collate。写成顶层类而非闭包：Windows / macOS 的 DataLoader 多进程用 spawn，
+    闭包无法被 pickle，num_workers>0 时会直接报错
+    """
+
+    def __init__(self, pad_token_id: int) -> None:
+        self.pad_token_id = pad_token_id
+
+    def __call__(self, batch: list[dict]) -> dict:
+        pad_token_id = self.pad_token_id
         max_len = max(len(b["input_ids"]) for b in batch)
         ids = torch.full((len(batch), max_len), pad_token_id, dtype=torch.long)
         mask = torch.zeros((len(batch), max_len), dtype=torch.long)
@@ -245,4 +315,12 @@ def build_collate(pad_token_id: int) -> Callable[[list[dict]], dict]:
             "scenario": [b["scenario"] for b in batch],
             "augment": [b["augment"] for b in batch],
         }
-    return collate
+
+
+def build_collate(pad_token_id: int) -> Callable[[list[dict]], dict]:
+    """
+    构建动态 padding 的 collate 函数
+    @param pad_token_id tokenizer 的 pad id
+    @return 可 pickle 的 collate 可调用对象
+    """
+    return _Collate(pad_token_id)
