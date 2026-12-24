@@ -30,7 +30,7 @@ from ml.datasets.text.schema import (
 )
 
 __all__ = [
-    "TextSample", "load_jsonl", "scenario_balanced_sampler", "augment_mix_sampler",
+    "TextSample", "load_jsonl", "scenario_balanced_sampler", "augment_mix_sampler", "stratified_subset",
     "TextAIGCDataset", "build_collate", "fit_surface_scaler",
 ]
 
@@ -127,6 +127,28 @@ def augment_mix_sampler(
     for aug, pool in by_aug.items():
         if aug != "none" and aug not in augment_mix:
             out.extend(pool)
+    rng.shuffle(out)
+    return out
+
+
+def stratified_subset(samples: Sequence[TextSample], fraction: float, seed: int = 42) -> list[TextSample]:
+    """
+    按标签分层抽取训练集的一部分（扫参用，实验规范 §5.4），每类各抽 round(n_类 × fraction) 条、至少 1 条
+    @param samples 已采样好的训练集
+    @param fraction 抽取比例，(0, 1]；1 时原样返回（顺序打乱）
+    @param seed 随机种子；同一种子、同一输入得到同一子集，各扫参组看到的训练样本一致
+    @return 抽取后的样本列表（已打乱）
+    """
+    if not 0 < fraction <= 1:
+        raise ValueError(f"fraction 必须在 (0, 1]：{fraction}")
+    rng = random.Random(seed)
+    by_label: dict[int, list[TextSample]] = defaultdict(list)
+    for s in samples:
+        by_label[int(s.label)].append(s)
+    out: list[TextSample] = []
+    for label in sorted(by_label):
+        pool = by_label[label]
+        out.extend(_take(pool, max(1, int(round(len(pool) * fraction))), rng))
     rng.shuffle(out)
     return out
 

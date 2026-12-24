@@ -22,6 +22,9 @@ best.pth 结构::
     }
 
 老 checkpoint（legacy/algorithms 产出）没有 hyperparams.arch，按 cls_only + 外部传入的 backbone 路径加载。
+
+大模型底座（hyperparams.llm 非空，课程 f4 系列）：model_state_dict 只有 LoRA 与各个头的参数，
+加载时先按 hyperparams.llm 重建底座（量化方式、加载层数、LoRA 结构），再灌入这些参数，见 ml/common/llm_fusion_model.py。
 """
 from __future__ import annotations
 
@@ -63,10 +66,31 @@ class LoadedDetector:
 
 
 def build_model_from_hparams(hp: dict, local_files_only: bool = False,
-                             base_model_override: str | None = None) -> FusionAIGCDetector:
+                             base_model_override: str | None = None,
+                             device: str | torch.device = "cpu") -> torch.nn.Module:
+    """
+    按 checkpoint.hyperparams 重建模型结构（权重另行灌入）
+    @param hp checkpoint.hyperparams
+    @param local_files_only 是否只读本地缓存
+    @param base_model_override 用指定的底座路径代替 hp.backbone
+    @param device 设备；大模型底座量化加载时直接放到该设备，其余模型由调用方 .to(device)
+    @return 模型（FusionAIGCDetector 或 LLMFusionDetector）
+    """
     backbone = base_model_override or hp.get("backbone")
     if not backbone:
         raise ValueError("checkpoint.hyperparams 缺 backbone，且未传 base_model_override")
+    if hp.get("llm"):
+        from ml.common.llm_fusion_model import LLMFusionDetector
+        return LLMFusionDetector(
+            backbone=backbone, llm=hp["llm"], arch=hp.get("arch", ARCH_CLS_ONLY),
+            num_classes=int(hp.get("num_classes", 2)),
+            classifier_hidden=int(hp.get("classifier_hidden", 256)), dropout=float(hp.get("dropout", 0.1)),
+            cnn_kernels=tuple(hp.get("cnn_kernels", (2, 3, 5))), cnn_filters=int(hp.get("cnn_filters", 128)),
+            surface_dim=int(hp.get("surface_dim", SURFACE_DIM)), surface_hidden=int(hp.get("surface_hidden", 64)),
+            num_sources=int(hp.get("num_sources", 0)), gradient_checkpointing=False,
+            local_files_only=local_files_only or os.path.isdir(str(backbone)),
+            use_cnn=bool(hp.get("use_cnn", True)), use_surface=bool(hp.get("use_surface", True)), device=device,
+        )
     return FusionAIGCDetector(
         backbone=backbone,
         arch=hp.get("arch", ARCH_CLS_ONLY),
@@ -107,17 +131,21 @@ def load_detector_from_checkpoint(
         hp.setdefault("backbone", base_model_override)
         hp.setdefault("max_length", hp.get("max_length", 512))
 
-    model = build_model_from_hparams(hp, base_model_override=base_model_override).to(device)
+    model = build_model_from_hparams(hp, base_model_override=base_model_override, device=device).to(device)
     state = ckpt.get("model_state_dict")
     if state is None:
         raise ValueError("checkpoint 缺 model_state_dict")
-    state = _remap_legacy_keys(state)
-    missing, unexpected = model.load_state_dict(state, strict=strict)
-    if missing or unexpected:
-        import logging
-        logging.getLogger(__name__).warning(
-            "load_state_dict: missing=%d unexpected=%d (first missing=%s)", len(missing), len(unexpected), missing[:3]
-        )
+    if hasattr(model, "load_exported_state_dict"):
+        # 大模型底座：只有 LoRA 与各个头，结构不一致直接报错（不能静默留着随机初始化的 LoRA / 头部）
+        model.load_exported_state_dict(state)
+    else:
+        state = _remap_legacy_keys(state)
+        missing, unexpected = model.load_state_dict(state, strict=strict)
+        if missing or unexpected:
+            import logging
+            logging.getLogger(__name__).warning(
+                "load_state_dict: missing=%d unexpected=%d (first missing=%s)", len(missing), len(unexpected), missing[:3]
+            )
     model.eval()
 
     tok_path = base_model_override or hp.get("backbone")
@@ -149,8 +177,10 @@ def save_checkpoint(
     metrics: dict,
 ) -> None:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    # 大模型底座只存 LoRA 与各个头（底座权重从 Hub / 本地目录重建），否则一个 checkpoint 就是几到十几 GB
+    state = model.export_state_dict() if hasattr(model, "export_state_dict") else model.state_dict()
     payload = {
-        "model_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+        "model_state_dict": {k: v.detach().cpu() for k, v in state.items()},
         "temperature": float(temperature),
         "platt_a": float(platt_a),
         "platt_b": float(platt_b),

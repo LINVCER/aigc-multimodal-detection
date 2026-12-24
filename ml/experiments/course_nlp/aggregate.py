@@ -13,8 +13,10 @@ run 目录名形如 c3-fusion 或 c3-fusion-s43（-s 后为种子）。
 3. 每组内：Youden 阈值下的 Macro-F1（c / f / b；z 系列主结果即 Youden）
 4. f3-lencal 长度分档校准后的 Macro-F1（后处理，作用于各微调模型）
 5. 每组内：攻击细分（三种攻击下 AI 的召回，以及人类样本的 FPR）
-6. 主矩阵内：显著性判定（多种子实验相对对照组，默认 c1-cls-plain-1ep），按实验规范 §4 判"提升 / 持平 / 下降"
-7. 运行信息：commit、GPU、显存峰值、耗时
+6. 主矩阵内：显著性判定（多种子实验相对对照组，默认 c1-cls-plain-1ep），按实验规范 §4 判"提升 / 持平 / 下降"；
+   同节附方法③的关键对比（c3b / f4 系列）
+7. f 系列内：f5-mil 句级多示例打分（后处理，只作用于 f4 系列）：Macro-F1、AUROC、Youden 阈值、攻击细分、各评测集人类 FPR
+8. 运行信息：commit、GPU、显存峰值、耗时
 
 用法::
 
@@ -42,6 +44,10 @@ DEFAULT_BASELINE = "c1-cls-plain-1ep"
 DEFAULT_SEED = 42
 MIN_DELTA = 0.005          # 实验规范 §4：Macro-F1 差值至少 0.005 才可能算提升
 SEEDED_PREFIXES = ("c", "f")   # 有训练随机性、需要多种子的系列；b / z 是确定性的
+# 实验规范 §3.1、§4：方法③的关键对比，每对为（实验组, 对照组）。
+# c3b 对照 c3 看 EMA 滞后的影响；f4a 以对照 c3b 的结果为准，对照 c3 的只作参考；f4b 对照 f4a
+F4_PAIRS = (("c3b-fusion-noema", "c3-fusion"), ("f4a-qwen-fusion", "c3b-fusion-noema"),
+            ("f4a-qwen-fusion", "c3-fusion"), ("f4b-qwen-mid", "f4a-qwen-fusion"))
 _RUN_RE = re.compile(r"^(?P<code>.+?)(?:-s(?P<seed>\d+))?$")
 
 # 分组口径（实验规范 §3.1）：主矩阵内部才允许互相比较，3 epoch 组只回答"轮数增加会怎样"
@@ -120,8 +126,10 @@ def discover_runs(root: str) -> list[dict]:
         # z 系列的主结果本身就是 val Youden 阈值，没有单独的 youden 报告
         youden = _load(os.path.join(d, "eval-report.youden.json"))
         lencal = _load(os.path.join(d, "eval-report.lencal.json"))     # f3-lencal 后处理结果，可能没有
+        mil = _load(os.path.join(d, "eval-report.mil.json"))           # f5-mil 后处理结果，只有 f4 系列有
+        mil_youden = _load(os.path.join(d, "eval-report.mil-youden.json"))
         runs.append({"name": name, "code": code, "seed": seed, "main": main, "youden": youden, "lencal": lencal,
-                     "meta": meta})
+                     "mil": mil, "mil_youden": mil_youden, "meta": meta})
     return runs
 
 
@@ -289,20 +297,35 @@ def metric_table(runs: list[dict], codes: list[str], report_key: str, metric: st
     return md_table(header, rows) if rows else "（暂无结果）"
 
 
-def attack_table(runs: list[dict], codes: list[str]) -> str:
+def attack_table(runs: list[dict], codes: list[str], report_key: str = "main") -> str:
     """
-    攻击细分：attack 集上三种攻击的 AI 召回，以及人类样本 FPR（主结果阈值）
+    攻击细分：attack 集上三种攻击的 AI 召回，以及人类样本 FPR
     @param runs 实验列表
     @param codes 有序编号
+    @param report_key main（主结果阈值）/ mil（f5-mil）等
     @return 表格文本
     """
-    cols = [collect(runs, "main", lambda rep, a=a: rep["sets"]["attack"]["by_augment"][a]["recall"]) for a in ATTACKS]
-    cols.append(collect(runs, "main", lambda rep: rep["sets"]["attack"]["by_augment"]["none"]["fpr"]))
-    cols.append(collect(runs, "main", lambda rep: rep["sets"]["normal"]["recall"]))
+    cols = [collect(runs, report_key, lambda rep, a=a: rep["sets"]["attack"]["by_augment"][a]["recall"]) for a in ATTACKS]
+    cols.append(collect(runs, report_key, lambda rep: rep["sets"]["attack"]["by_augment"]["none"]["fpr"]))
+    cols.append(collect(runs, report_key, lambda rep: rep["sets"]["normal"]["recall"]))
     rows = [[c] + [fmt(col.get(c, []), c[:1] in SEEDED_PREFIXES) for col in cols]
             for c in codes if any(c in col for col in cols)]
     return md_table(["编号"] + [f"{a} 召回" for a in ATTACKS] + ["人类 FPR", "对照：normal 召回"], rows) \
         if rows else "（暂无结果）"
+
+
+def fpr_table(runs: list[dict], codes: list[str], report_key: str) -> str:
+    """
+    各评测集的人类类 FPR（人写文本被判为 AI 的比例）；f5-mil 取各句最大值，句子越多越容易误报，需按长度档对照
+    @param runs 实验列表
+    @param codes 有序编号
+    @param report_key main / mil 等
+    @return 表格文本
+    """
+    cols = [collect(runs, report_key, lambda rep, s=s: rep["sets"][s]["fpr"]) for s in SETS]
+    rows = [[c] + [fmt(col.get(c, []), c[:1] in SEEDED_PREFIXES) for col in cols]
+            for c in codes if any(c in col for col in cols)]
+    return md_table(["编号"] + list(SETS), rows) if rows else "（暂无结果）"
 
 
 def significance_table(runs: list[dict], codes: list[str], baseline: str = DEFAULT_BASELINE) -> str:
@@ -339,6 +362,22 @@ def significance_table(runs: list[dict], codes: list[str], baseline: str = DEFAU
     return md_table(["编号（对比 " + baseline + "）"] + list(metrics), rows) if rows else "（暂无多种子实验）"
 
 
+def f4_pairs_section(runs: list[dict], codes: list[str]) -> str:
+    """
+    方法③的关键对比（F4_PAIRS），判定规则同 significance_table
+    @param runs 实验列表
+    @param codes 有序编号
+    @return 各对比的表格文本，没有 f4 结果时给出说明
+    """
+    parts = []
+    for c, b in F4_PAIRS:
+        if c not in codes:
+            continue
+        # 对照组还没跑时写明原因，不要误报成"暂无 f4 结果"
+        parts.append(significance_table(runs, [c], b) if b in codes else f"（{c} 的对照组 {b} 暂无结果，暂不判定）")
+    return "\n\n".join(parts) if parts else "（暂无 f4 结果）"
+
+
 def runinfo_table(runs: list[dict]) -> str:
     """
     运行信息表
@@ -370,6 +409,7 @@ def render(root: str, baseline: str = DEFAULT_BASELINE) -> str:
         raise SystemExit(f"{root} 下没有找到任何 eval-report.json")
     codes = sorted({r["code"] for r in runs}, key=code_sort_key)
     grouped = group_runs(runs)
+    mil_codes = [c for c in codes if any(r["code"] == c and r["mil"] is not None for r in runs)]
     dirty = [r["name"] for r in runs if r["meta"].get("git_dirty")]
     parts = [
         "# 课程实验结果汇总（DetectRL-ZH）",
@@ -416,7 +456,30 @@ def render(root: str, baseline: str = DEFAULT_BASELINE) -> str:
         parts += ["", f"### {sec}.4 攻击细分（attack 集，主结果阈值）", "", attack_table(grp, gcodes)]
         if key == "main":
             parts += ["", f"### {sec}.5 显著性判定（相对 {baseline}，实验规范 §4）", "",
-                      significance_table(grp, gcodes, baseline)]
+                      significance_table(grp, gcodes, baseline), "",
+                      "方法③的关键对比（c3b 对照 c3 看 EMA 滞后的影响；f4a 以对照 c3b 的结果为准，"
+                      "对照 c3 的只作参考；f4b 对照 f4a）：", "",
+                      f4_pairs_section(runs, codes)]
+        elif key == "fusion":
+            parts += [
+                "", f"### {sec}.5 句级多示例打分（f5-mil，后处理，只作用于 f4 系列）", "",
+                "不重新训练：整篇一次前向，按 。！？； 切句，用同一个分类头给每句打分，整篇取各句 logit 的最大值；"
+                "在 val 的 MIL 分数上重新拟合温度 + Platt，阈值 0.5。只用 val，不碰测试集；与本组主结果同一编号逐行对比即为增益。", "",
+                f"#### {sec}.5.1 Macro-F1", "",
+                metric_table(grp, mil_codes, "mil", "macro_f1", with_overall=True),
+                "", f"#### {sec}.5.2 AUROC", "",
+                metric_table(grp, mil_codes, "mil", "auroc", with_overall=False),
+                "", f"#### {sec}.5.3 val Youden 阈值下的 Macro-F1（补充）", "",
+                metric_table(grp, mil_codes, "mil_youden", "macro_f1", with_overall=True),
+                "", f"#### {sec}.5.4 攻击细分（重点看 mixcase 召回）", "",
+                attack_table(grp, mil_codes, "mil"),
+                "", f"#### {sec}.5.5 各评测集的人类 FPR：主结果 → MIL", "",
+                "取最大值会让句子多的人写文本更容易误报，按长度档对照两张表。", "",
+                "主结果：", "",
+                fpr_table(grp, mil_codes, "main"),
+                "", "MIL：", "",
+                fpr_table(grp, mil_codes, "mil"),
+            ]
         sec += 1
     seeded = [r for r in runs if r["code"][:1] in SEEDED_PREFIXES]
     parts += [
