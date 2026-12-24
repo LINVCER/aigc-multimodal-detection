@@ -96,17 +96,25 @@ def load_models(specs: list[str], device: str, threshold_key: str, base_model: s
 
 def model_info(m: DemoModel) -> dict:
     """
-    模型的展示信息（结构开关、版本、val 指标）
+    模型的展示信息（结构开关、版本、校准参数、阈值来源、val 指标）
     @param m 演示模型
     @return 可 JSON 序列化的字典
     """
     hp, mt = m.det.hparams, m.det.metrics
+    val = mt.get("val") if isinstance(mt.get("val"), dict) else mt   # checkpoint 里指标在 val 子字典下
     return {
         "name": m.name, "version": hp.get("version"), "arch": m.det.arch,
+        "backbone": hp.get("backbone"), "max_length": m.det.max_length,
         "use_cnn": m.det.arch != "cls_only" and bool(hp.get("use_cnn", True)),
         "use_surface": m.det.uses_surface, "source_head": int(hp.get("num_sources", 0)) > 0,
         "threshold": m.threshold, "threshold_key": m.threshold_key,
-        "val_auroc": mt.get("auroc"), "val_macro_f1": mt.get("macro_f1"),
+        "threshold_source": f"checkpoint.thresholds.{m.threshold_key}",
+        "thresholds": dict(m.det.thresholds),
+        "calibration": {"applied": True, "temperature": m.det.temperature,
+                        "platt_a": m.det.platt_a, "platt_b": m.det.platt_b,
+                        "ece_before": val.get("ece_before"), "ece_after": val.get("ece_after")},
+        "tag": mt.get("tag"), "best_step": mt.get("best_step"),
+        "val_auroc": val.get("auroc"), "val_macro_f1": val.get("macro_f1"),
     }
 
 
@@ -152,7 +160,13 @@ class Predictor:
                 raw = float(logits[0, 1].float().cpu())          # 与 eval.py 同口径：取 logits[:, 1]
                 prob = float(apply_calibration(np.asarray([raw]),
                                                CalibrationParams(det.temperature, det.platt_a, det.platt_b))[0])
-                out.append({"name": m.name, "prob": prob, "raw_logit": raw, "threshold": m.threshold,
+                out.append({"name": m.name, "prob": prob, "raw_logit": raw,
+                            "raw_prob": float(1.0 / (1.0 + np.exp(-raw))),   # 未校准 sigmoid(raw_logit)
+                            "calibration": {"applied": True, "temperature": det.temperature,
+                                            "platt_a": det.platt_a, "platt_b": det.platt_b},
+                            "threshold": m.threshold, "threshold_key": m.threshold_key,
+                            "threshold_source": f"checkpoint.thresholds.{m.threshold_key}",
+                            "version": det.hparams.get("version"),
                             "is_ai": prob >= m.threshold})
         return {"models": out, "tokens": n_tokens, "max_length": max_len, "truncated": n_tokens > max_len,
                 "facts": surface_facts(text), "ms": round((time.time() - t0) * 1000)}
